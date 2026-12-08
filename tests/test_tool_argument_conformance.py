@@ -33,12 +33,21 @@ from unittest.mock import Mock
 
 import pytest
 from akgentic.core import ActorAddressProxy
+from akgentic.core.agent_state import BaseState
+from akgentic.core.messages import Message
 from akgentic.core.orchestrator import Orchestrator
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic_ai import ModelRetry, Tool
 
 import akgentic.tool
-from akgentic.tool.core import TOOL_CALL, BaseToolParam, ToolCard, ToolFactory
+from akgentic.tool.core import (
+    TOOL_CALL,
+    BaseToolParam,
+    ContextState,
+    ToolCard,
+    ToolFactory,
+    ToolState,
+)
 from akgentic.tool.mcp import MCPHTTPConnectionConfig
 from akgentic.tool.metadata.tool import RenderMetadata
 from tests.test_kg_tool import MockActorToolObserver
@@ -58,7 +67,7 @@ def _import_every_module() -> None:
         importlib.import_module(module.name)
 
 
-def _subclasses(cls: type[ToolCard]) -> Iterator[type[ToolCard]]:
+def _subclasses[T](cls: type[T]) -> Iterator[type[T]]:
     for sub in cls.__subclasses__():
         yield sub
         yield from _subclasses(sub)
@@ -339,6 +348,25 @@ def test_every_discovered_card_is_wired() -> None:
     )
 
 
+def _mentions_a_param(annotation: object) -> bool:
+    if isinstance(annotation, type):
+        return issubclass(annotation, BaseToolParam)
+    return any(_mentions_a_param(arg) for arg in get_args(annotation))
+
+
+@pytest.mark.parametrize("card_cls", DISCOVERED_CARDS, ids=lambda cls: cls.__name__)
+def test_the_maximal_build_reaches_every_capability(card_cls: type[ToolCard]) -> None:
+    """A capability typed other than ``<Param> | bool`` would be left out of the maximal
+    build without a sound, so a tool only it exposes would never be probed."""
+    reached = {name for name, _ in _capability_params(card_cls)}
+    missed = [
+        name
+        for name, info in card_cls.model_fields.items()
+        if _mentions_a_param(info.annotation) and name not in reached
+    ]
+    assert not missed, f"capability fields the maximal build cannot expose: {missed}"
+
+
 @pytest.mark.parametrize("configuration", CONFIGURATIONS)
 @pytest.mark.parametrize("card_cls", DISCOVERED_CARDS, ids=lambda cls: cls.__name__)
 def test_a_request_list_never_validates(
@@ -411,3 +439,28 @@ def test_every_object_schema_refuses_undeclared_keys(
         schema = tool.tool_def.parameters_json_schema
         failures.extend(f"{tool.name} at {v}" for v in _schema_violations(schema, []))
     assert not failures, "\n".join(failures)
+
+
+_MUST_NOT_FORBID: tuple[type[BaseModel], ...] = (
+    ToolCard,
+    BaseToolParam,
+    BaseState,
+    ContextState,
+    ToolState,
+    Message,
+)
+"""Persisted, state, event and configuration families: ``ignore`` is what lets stored
+data survive a removed field, so ``forbid`` must never reach them."""
+
+
+def test_no_persisted_or_configuration_model_forbids() -> None:
+    """The other half of the rule, enumerated: no card, param, state or event in
+    ``akgentic.tool`` refuses an unknown key, inherited ``forbid`` included."""
+    offenders = sorted(
+        f"{cls.__module__}.{cls.__qualname__}"
+        for base in _MUST_NOT_FORBID
+        for cls in {base, *_subclasses(base)}
+        if (cls is base or cls.__module__.startswith("akgentic.tool."))
+        and cls.model_config.get("extra") == "forbid"
+    )
+    assert not offenders, f"forbid on a persisted or configuration model: {offenders}"
