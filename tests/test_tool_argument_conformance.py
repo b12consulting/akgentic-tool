@@ -50,6 +50,7 @@ from akgentic.tool.core import (
 )
 from akgentic.tool.mcp import MCPHTTPConnectionConfig
 from akgentic.tool.metadata.tool import RenderMetadata
+from tests.notification.conftest import FAKE_MESSAGE_PATH
 from tests.test_kg_tool import MockActorToolObserver
 from tests.workspace.conftest import WORKSPACE_NAME, FakeActorToolObserver, FakeOrchestratorProxy
 
@@ -157,7 +158,9 @@ WIRING: dict[str, _Wiring] = {
     ),
     "MetadataTool": _Wiring(param_kwargs={RenderMetadata: {"template": "Customer {name}"}}),
     "ModelTool": _Wiring(),
-    "NotificationTool": _Wiring(),
+    # The default message_class lives in akgentic-agent, which this package does not
+    # depend on: CI installs akgentic-tool alone, so the default is not importable there.
+    "NotificationTool": _Wiring(card_kwargs={"message_class": FAKE_MESSAGE_PATH}),
     "PlanningTool": _Wiring(),
     "SearchTool": _Wiring(),
     "SkillTool": _Wiring(),
