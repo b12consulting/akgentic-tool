@@ -175,6 +175,10 @@ Applied in a fixed order: **create entities → create relations → update enti
 relations → delete entities**. Creating an entity and a relation that references it in the same
 call therefore works.
 
+**A key the models do not declare, at any depth, is refused with a retry**, and so is a call that
+names no operation at all. A misspelt field, or a reply's request list put in this call, never
+returns `"Done"` with nothing changed: the whole call is refused, valid items included.
+
 | Model | Fields |
 |---|---|
 | `EntityCreate` | `name` (the deduplication key), `entity_type`, `description`, `observations: list[str]`, `is_root: bool` |

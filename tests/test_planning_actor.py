@@ -6,12 +6,15 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic import ValidationError
+from akgentic.core.utils.serializer import SerializableBaseModel
+from pydantic import BaseModel, ValidationError
 
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.planning.planning_actor import (
     PLAN_COLLECTION,
     PlanActor,
+    PlanManagerState,
+    Task,
     TaskCreate,
     TaskUpdate,
     UpdatePlan,
@@ -692,3 +695,90 @@ class TestAFailedRemoveIsContained:
         assert actor.state.task_list == []
         proxy.remove.assert_called_once()
         assert len(_guard_warnings(caplog, actor, proxy)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Tool-argument models refuse what they do not declare (Story 67.1, issue #461)
+# ---------------------------------------------------------------------------
+
+_TASK_CREATE = {"id": 1, "status": "pending", "description": "d", "owner": ""}
+
+_ARGUMENT_MODEL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
+    (UpdatePlan, {}),
+    (TaskCreate, _TASK_CREATE),
+    (TaskUpdate, {"id": 1}),
+]
+
+
+class TestPlanningArgumentModelsForbidExtraKeys:
+    """The LLM-filled planning models refuse an undeclared key, top-level and nested."""
+
+    @pytest.mark.parametrize(
+        ("model", "payload"),
+        _ARGUMENT_MODEL_PAYLOADS,
+        ids=[model.__name__ for model, _ in _ARGUMENT_MODEL_PAYLOADS],
+    )
+    def test_one_undeclared_key_is_refused(
+        self, model: type[BaseModel], payload: dict[str, object]
+    ) -> None:
+        model.model_validate(payload)  # the base payload is valid on its own
+
+        with pytest.raises(ValidationError) as excinfo:
+            model.model_validate({**payload, "colour": "x"})
+
+        assert [error["type"] for error in excinfo.value.errors()] == ["extra_forbidden"]
+
+    def test_a_misspelt_nested_key_is_refused(self) -> None:
+        """``state`` for ``status`` used to be dropped, leaving the task unchanged."""
+        with pytest.raises(ValidationError) as excinfo:
+            UpdatePlan.model_validate({"update_tasks": [{"id": 3, "state": "done"}]})
+
+        (error,) = excinfo.value.errors()
+        assert error["type"] == "extra_forbidden"
+        assert error["loc"] == ("update_tasks", 0, "state")
+
+    def test_update_plan_stays_a_plain_base_model(self) -> None:
+        assert not issubclass(UpdatePlan, SerializableBaseModel)
+
+    def test_plan_manager_state_does_not_forbid(self) -> None:
+        assert PlanManagerState.model_config.get("extra") != "forbid"
+
+
+class TestPersistedTaskStaysForwardCompatible:
+    """``Task`` is stored in ``PlanManagerState.task_list`` and must survive a removed field."""
+
+    def test_task_does_not_inherit_forbid(self) -> None:
+        assert Task.model_config.get("extra") == "ignore"
+        assert issubclass(Task, TaskCreate)
+
+    @pytest.mark.parametrize("with_model_key", [True, False], ids=["with-__model__", "bare"])
+    def test_a_stored_task_with_an_unknown_key_loads(self, with_model_key: bool) -> None:
+        stored: dict[str, object] = {**_TASK_CREATE, "creator": "@Alice", "retired": "x"}
+        if with_model_key:
+            stored["__model__"] = Task(**_TASK_CREATE).model_dump()["__model__"]
+
+        state = PlanManagerState.model_validate({"task_list": [stored]})
+
+        (task,) = state.task_list
+        assert isinstance(task, Task)
+        assert task.id == 1
+        assert task.creator == "@Alice"
+        assert "retired" not in task.model_dump()
+        assert not hasattr(task, "retired")
+
+
+class TestPlanningArgumentModelsRoundTripUnderForbid:
+    """Nested ``__model__`` keys do not trip ``forbid`` on a dump re-validated."""
+
+    def test_update_plan_round_trips(self) -> None:
+        update = UpdatePlan(
+            create_tasks=[TaskCreate(**_TASK_CREATE, dependencies=[2])],
+            update_tasks=[TaskUpdate(id=2, status="completed", output="ok")],
+            delete_tasks=[4],
+        )
+        dumped = update.model_dump()
+        assert "__model__" not in dumped
+        assert "__model__" in dumped["create_tasks"][0]
+        assert "__model__" in dumped["update_tasks"][0]
+
+        assert UpdatePlan.model_validate(dumped) == update

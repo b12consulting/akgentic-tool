@@ -5,7 +5,7 @@ import logging
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from akgentic.core.actor_address import ActorAddress
 from akgentic.core.agent import Akgent
@@ -66,7 +66,13 @@ def _score_label(task_id: int, keyword_ids: set[int], vector_scores: Mapping[int
     return "keyword match"
 
 
+# TaskCreate, TaskUpdate and UpdatePlan are filled in by the LLM through
+# ``update_planning``. Each one refuses an undeclared key, nested items included, so a
+# misspelt field or a request list put in the call gets a retry instead of being
+# silently dropped (issue #461).
 class TaskCreate(SerializableBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: int = Field(..., description="Unique identifier of the task.")
     status: TaskStatus = Field(..., description="Status of the task.")
     description: str = Field(
@@ -80,6 +86,8 @@ class TaskCreate(SerializableBaseModel):
 
 
 class TaskUpdate(SerializableBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: int = Field(..., description="Unique identifier of the task.")
     status: TaskStatus | None = Field(default=None, description="New status of the task.")
     description: str | None = Field(
@@ -106,6 +114,10 @@ class TaskUpdate(SerializableBaseModel):
 
 
 class Task(TaskCreate):
+    # Persisted in PlanManagerState.task_list: it must still load after a field is
+    # removed, so it does not inherit TaskCreate's ``forbid``.
+    model_config = ConfigDict(extra="ignore")
+
     output: str = Field(default="", description="Output or result of the task.")
     creator: str = Field(default="", description="Team member name who creates the task.")
     updated_at: datetime.datetime = Field(
@@ -115,6 +127,8 @@ class Task(TaskCreate):
 
 
 class UpdatePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     create_tasks: list[TaskCreate] = Field(
         default_factory=list, description="Tasks to add to the plan."
     )

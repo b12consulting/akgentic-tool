@@ -178,6 +178,11 @@ class UpdatePlan(BaseModel):
 
 `status` is `"pending" | "started" | "completed" | "abort"`.
 
+**A key the models do not declare, at any depth, is refused with a retry**, and so is a call that
+names no operation at all. `{"id": 3, "state": "completed"}` (for `status`), or a reply's request
+list put in this call, never returns `"Done"` with nothing changed: the whole call is refused.
+`Task` is the exception: it is persisted, so it ignores an unknown key and an old plan still loads.
+
 `description` over 300 characters is a **validation error** the model must correct; `output` over
 150 characters is **truncated to 147 characters plus `...`** by a `before` validator, so a verbose
 result never fails a call. Both limits are stated in the tool docstring so the model respects them

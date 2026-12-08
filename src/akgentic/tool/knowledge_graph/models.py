@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from akgentic.core.agent_state import BaseState
 from akgentic.core.utils.serializer import SerializableBaseModel
@@ -68,12 +68,18 @@ class Relation(SerializableBaseModel):
 # CRUD request models
 # ---------------------------------------------------------------------------
 
+# The models below are filled in by the LLM through ``update_graph``. Each one refuses
+# an undeclared key, nested items included, so a misspelt field or a request list put
+# in the call gets a retry instead of being silently dropped (issue #461).
+
 
 class EntityCreate(SerializableBaseModel):
     """Request to create a new entity.
 
     Mirrors Entity fields minus ``id`` (auto-generated on creation).
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(..., description="Unique entity name.")
     entity_type: str = Field(..., description="Classification label.")
@@ -89,6 +95,8 @@ class EntityUpdate(SerializableBaseModel):
     only non-None values are applied.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., description="Entity name to update (lookup key).")
     description: str | None = Field(default=None, description="New description.")
     entity_type: str | None = Field(default=None, description="New entity type.")
@@ -102,6 +110,8 @@ class EntityUpdate(SerializableBaseModel):
 class RelationCreate(SerializableBaseModel):
     """Request to create a new relation."""
 
+    model_config = ConfigDict(extra="forbid")
+
     from_entity: str = Field(..., description="Source entity name.")
     to_entity: str = Field(..., description="Target entity name.")
     relation_type: str = Field(..., description="Relation label.")
@@ -110,6 +120,8 @@ class RelationCreate(SerializableBaseModel):
 
 class RelationDelete(SerializableBaseModel):
     """Request to delete a relation by its unique triple."""
+
+    model_config = ConfigDict(extra="forbid")
 
     from_entity: str = Field(..., description="Source entity name.")
     to_entity: str = Field(..., description="Target entity name.")
@@ -127,6 +139,11 @@ class ManageGraph(SerializableBaseModel):
     Operation order: create_entities → create_relations → update_entities
     → delete_relations → delete_entities.
     """
+
+    # Unknown keys fail validation instead of being ignored, so a model that puts
+    # something else in this call (its reply, search arguments) gets a retry, not a
+    # no-op "Done" (issue #461).
+    model_config = ConfigDict(extra="forbid")
 
     create_entities: list[EntityCreate] = Field(
         default_factory=list, description="Entities to add."
@@ -248,6 +265,10 @@ class SearchQuery(SerializableBaseModel):
     ``find_paths`` computes BFS shortest paths between the top 5 entity hits
     (max 10 pairs).
     """
+
+    # Filled in by the LLM through ``search_graph``: a misspelt option is refused with a
+    # retry instead of silently falling back to its default (issue #461).
+    model_config = ConfigDict(extra="forbid")
 
     query: str = Field(..., description="Search query string.")
     top_k: int | None = Field(
