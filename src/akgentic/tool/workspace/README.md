@@ -967,7 +967,7 @@ Seven properties, each of them load-bearing:
 | `workspace_view` | `(path) -> BinaryContent` | vision input |
 | `workspace_write` | `(path, content)` | gated; preserves the file's existing CRLF/LF ending |
 | `workspace_edit` | `(path, old_string, new_string, replace_all=False)` | gated; 7-strategy match cascade, exact-only on a changed file |
-| `workspace_multi_edit` | `(edits: list[EditItem])` | gated; **all-or-nothing** across every file it names |
+| `workspace_multi_edit` | `(edits: list[EditItem])` | gated; **all-or-nothing** across every file it names; a key an `EditItem` does not declare is refused with a retry |
 | `workspace_patch` | `(patch_text)` | gated; GNU unified diff, add / update / delete; **all-or-nothing** |
 | `workspace_delete` | `(path)` | gated |
 | `workspace_mkdir` | `(path)` | routed but not gated; creates parents, idempotent |
