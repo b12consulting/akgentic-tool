@@ -19,7 +19,6 @@ from akgentic.tool.workspace.models import content_sha
 from akgentic.tool.workspace.read import (
     _expand_braces,
     _grep_python,
-    _grep_rg,
 )
 from akgentic.tool.workspace.readers import DocumentReader, MediaContent
 from akgentic.tool.workspace.tool import (
@@ -463,145 +462,91 @@ class TestWorkspaceGlob:
 
 class TestGrepPython:
     def test_finds_matching_lines(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text("import os\nimport sys\n", encoding="utf-8")
-        results = _grep_python(tmp_path, "import os", "", 100, 2000)
+        fs = Filesystem(str(tmp_path), "ws")
+        (fs.root / "a.py").write_text("import os\nimport sys\n", encoding="utf-8")
+        results, truncated = _grep_python(fs, fs.root, "import os", "", 100, 2000)
         assert len(results) == 1
+        assert not truncated
         path, lineno, line = results[0]
         assert lineno == 1
         assert "import os" in line
 
     def test_respects_include_glob(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text("import os\n", encoding="utf-8")
-        (tmp_path / "b.txt").write_text("import os\n", encoding="utf-8")
-        results = _grep_python(tmp_path, "import os", "*.py", 100, 2000)
+        fs = Filesystem(str(tmp_path), "ws")
+        (fs.root / "a.py").write_text("import os\n", encoding="utf-8")
+        (fs.root / "b.txt").write_text("import os\n", encoding="utf-8")
+        results, _ = _grep_python(fs, fs.root, "import os", "*.py", 100, 2000)
         paths = [r[0].name for r in results]
         assert "a.py" in paths
         assert "b.txt" not in paths
 
     def test_no_matches_returns_empty(self, tmp_path: Path) -> None:
-        (tmp_path / "x.py").write_text("nothing here\n", encoding="utf-8")
-        results = _grep_python(tmp_path, "xyzzy_does_not_exist", "", 100, 2000)
+        fs = Filesystem(str(tmp_path), "ws")
+        (fs.root / "x.py").write_text("nothing here\n", encoding="utf-8")
+        results, truncated = _grep_python(fs, fs.root, "xyzzy_does_not_exist", "", 100, 2000)
         assert results == []
+        assert not truncated
 
     def test_max_results_cap(self, tmp_path: Path) -> None:
+        fs = Filesystem(str(tmp_path), "ws")
         content = "\n".join(["match"] * 10)
-        (tmp_path / "a.py").write_text(content, encoding="utf-8")
-        results = _grep_python(tmp_path, "match", "", 3, 2000)
+        (fs.root / "a.py").write_text(content, encoding="utf-8")
+        results, truncated = _grep_python(fs, fs.root, "match", "", 3, 2000)
         assert len(results) == 3
+        assert truncated
 
     def test_line_truncation(self, tmp_path: Path) -> None:
-        (tmp_path / "a.py").write_text("x" * 100 + "\n", encoding="utf-8")
-        results = _grep_python(tmp_path, "xxx", "", 100, 10)
+        fs = Filesystem(str(tmp_path), "ws")
+        (fs.root / "a.py").write_text("x" * 100 + "\n", encoding="utf-8")
+        results, _ = _grep_python(fs, fs.root, "xxx", "", 100, 10)
         assert len(results[0][2]) <= 10
 
     def test_skips_directories_from_rglob(self, tmp_path: Path) -> None:
         """rglob may yield directories; they must be skipped gracefully."""
-        sub = tmp_path / "subdir"
+        fs = Filesystem(str(tmp_path), "ws")
+        sub = fs.root / "subdir"
         sub.mkdir()
-        (tmp_path / "a.py").write_text("match\n", encoding="utf-8")
-        results = _grep_python(tmp_path, "match", "", 100, 2000)
+        (fs.root / "a.py").write_text("match\n", encoding="utf-8")
+        results, _ = _grep_python(fs, fs.root, "match", "", 100, 2000)
         # Only the file should produce results, not the directory
-        assert all(r[0].is_file() for r in results)
+        assert [r[0].name for r in results] == ["a.py"]
 
     def test_skips_unreadable_files(self, tmp_path: Path) -> None:
-        """OSError during read_text must be swallowed and the file skipped."""
-        good = tmp_path / "good.py"
-        bad = tmp_path / "bad.py"
+        """OSError during the read must be swallowed and the file skipped."""
+        fs = Filesystem(str(tmp_path), "ws")
+        good = fs.root / "good.py"
+        bad = fs.root / "bad.py"
         good.write_text("match\n", encoding="utf-8")
         bad.write_text("match\n", encoding="utf-8")
-        original_read_text = Path.read_text
+        original_read_bytes = Path.read_bytes
+        refused: list[str] = []
 
-        def patched_read_text(self: Path, **kwargs: object) -> str:  # type: ignore[misc]
+        def patched_read_bytes(self: Path) -> bytes:
             if self.name == "bad.py":
+                refused.append(self.name)
                 raise OSError("permission denied")
-            return original_read_text(self, **kwargs)  # type: ignore[arg-type]
+            return original_read_bytes(self)
 
-        with patch.object(Path, "read_text", patched_read_text):
-            results = _grep_python(tmp_path, "match", "", 100, 2000)
+        with patch.object(Path, "read_bytes", patched_read_bytes):
+            results, _ = _grep_python(fs, fs.root, "match", "", 100, 2000)
+        # The patch was reached: a read method the engine never calls would
+        # leave this spec vacuously green.
+        assert refused == ["bad.py"]
         result_names = [r[0].name for r in results]
         assert "good.py" in result_names
         assert "bad.py" not in result_names
 
-
-# ---------------------------------------------------------------------------
-# Task 5: _grep_rg helper
-# ---------------------------------------------------------------------------
-
-
-class TestGrepRg:
-    def test_returns_none_when_rg_not_on_path(self, tmp_path: Path) -> None:
-        with patch("shutil.which", return_value=None):
-            result = _grep_rg(tmp_path, "pattern", "", 100)
-        assert result is None
-
-    def test_returns_none_on_subprocess_error(self, tmp_path: Path) -> None:
-        with (
-            patch("shutil.which", return_value="/usr/bin/rg"),
-            patch("subprocess.run", side_effect=OSError("no rg")),
-        ):
-            result = _grep_rg(tmp_path, "pattern", "", 100)
-        assert result is None
-
-    def test_returns_none_on_timeout(self, tmp_path: Path) -> None:
-        import subprocess as _subprocess
-
-        with (
-            patch("shutil.which", return_value="/usr/bin/rg"),
-            patch(
-                "subprocess.run",
-                side_effect=_subprocess.TimeoutExpired(cmd=["rg"], timeout=15),
-            ),
-        ):
-            result = _grep_rg(tmp_path, "pattern", "", 100)
-        assert result is None
-
-    def test_returns_none_on_nonzero_returncode(self, tmp_path: Path) -> None:
-        mock_result = MagicMock()
-        mock_result.returncode = 2
-        mock_result.stdout = ""
-        with (
-            patch("shutil.which", return_value="/usr/bin/rg"),
-            patch("subprocess.run", return_value=mock_result),
-        ):
-            result = _grep_rg(tmp_path, "pattern", "", 100)
-        assert result is None
-
-    def test_parses_rg_output_into_tuples(self, tmp_path: Path) -> None:
-        fake_file = tmp_path / "x.py"
-        fake_file.write_bytes(b"")
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = f"{fake_file}:3:import os\n".encode()
-        with (
-            patch("shutil.which", return_value="/usr/bin/rg"),
-            patch("subprocess.run", return_value=mock_result),
-        ):
-            result = _grep_rg(tmp_path, "import", "", 100)
-        assert result is not None
-        assert len(result) == 1
-        path, lineno, line = result[0]
-        assert lineno == 3
-        assert line == "import os"
-
     def test_a_non_utf8_match_line_is_returned_lossily_not_raised(self, tmp_path: Path) -> None:
-        """Story 5.13: ``rg`` hands back raw bytes; a Latin-1 hit must not kill the search.
+        """Story 5.13: a Latin-1 hit must not kill the search.
 
-        ``text=True`` decoded strictly, so one accented byte in a matching line
-        raised out of the closure. Search is the one place a lossy decode is
-        right — the same ``errors="replace"`` the Python fallback has always used.
+        Search is the one place a lossy decode is right: the matching line comes
+        back with ``errors="replace"`` rather than raising out of the closure.
         """
-        fake_file = tmp_path / "legacy.txt"
-        fake_file.write_bytes(b"")
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = str(fake_file).encode() + b":1:caf\xe9 import\n"
-        with (
-            patch("shutil.which", return_value="/usr/bin/rg"),
-            patch("subprocess.run", return_value=mock_result),
-        ):
-            result = _grep_rg(tmp_path, "import", "", 100)
-        assert result is not None
-        _path, lineno, line = result[0]
+        fs = Filesystem(str(tmp_path), "ws")
+        (fs.root / "legacy.txt").write_bytes(b"caf\xe9 import\n")
+        results, _ = _grep_python(fs, fs.root, "import", "", 100, 2000)
+        assert len(results) == 1
+        _path, lineno, line = results[0]
         assert lineno == 1
         assert line == "caf� import"
 
@@ -612,13 +557,12 @@ class TestGrepRg:
 
 
 class TestWorkspaceGrep:
-    def test_grep_python_fallback_finds_matches(self, tmp_path: Path) -> None:
+    def test_grep_finds_matches(self, tmp_path: Path) -> None:
         tool = make_tool(tmp_path)
         root = tool.workspace._root
         (root / "main.py").write_text("import os\npass\n", encoding="utf-8")
         fn = tool.get_tools()[3]  # workspace_grep
-        with patch("akgentic.tool.workspace.read._grep_rg", return_value=None):
-            result = fn("import os")
+        result = fn("import os")
         assert "main.py" in result
         assert "import os" in result
 
@@ -627,8 +571,7 @@ class TestWorkspaceGrep:
         root = tool.workspace._root
         (root / "x.py").write_text("nothing\n", encoding="utf-8")
         fn = tool.get_tools()[3]
-        with patch("akgentic.tool.workspace.read._grep_rg", return_value=None):
-            result = fn("xyzzy_not_found")
+        result = fn("xyzzy_not_found")
         assert result == "No matches found."
 
     def test_grep_with_include_filter(self, tmp_path: Path) -> None:
@@ -637,8 +580,7 @@ class TestWorkspaceGrep:
         (root / "a.py").write_text("needle\n", encoding="utf-8")
         (root / "b.txt").write_text("needle\n", encoding="utf-8")
         fn = tool.get_tools()[3]
-        with patch("akgentic.tool.workspace.read._grep_rg", return_value=None):
-            result = fn("needle", include="*.py")
+        result = fn("needle", include="*.py")
         assert "a.py" in result
         assert "b.txt" not in result
 
@@ -647,21 +589,6 @@ class TestWorkspaceGrep:
         fn = tool.get_tools()[3]
         with pytest.raises(RetriableError, match="Path escapes workspace root"):
             fn("pattern", path="../../etc")
-
-    def test_grep_uses_rg_when_available(self, tmp_path: Path) -> None:
-        """When rg returns results, _grep_python must NOT be called."""
-        tool = make_tool(tmp_path)
-        root = tool.workspace._root
-        fake_match = (root / "x.py", 1, "import os")
-        fn = tool.get_tools()[3]
-        with (
-            patch("akgentic.tool.workspace.read._grep_rg", return_value=[fake_match]) as mock_rg,
-            patch("akgentic.tool.workspace.read._grep_python") as mock_py,
-        ):
-            result = fn("import os")
-        mock_rg.assert_called_once()
-        mock_py.assert_not_called()
-        assert "x.py" in result
 
 
 # ---------------------------------------------------------------------------
@@ -846,9 +773,8 @@ class TestRetriableErrorReadTool:
         # Write a file so grep actually tries to match
         (tool.workspace._root / "test.txt").write_text("hello", encoding="utf-8")
         grep_fn = next(t for t in tool.get_tools() if t.__name__ == "workspace_grep")
-        with patch("akgentic.tool.workspace.read._grep_rg", return_value=None):
-            with pytest.raises(RetriableError, match="Invalid regex pattern"):
-                grep_fn("[invalid")  # unclosed bracket — invalid regex
+        with pytest.raises(RetriableError, match="Invalid regex pattern"):
+            grep_fn("[invalid")  # unclosed bracket — invalid regex
 
     def test_grep_permission_error_raises_retriable_error(self, tmp_path: Path) -> None:
         """workspace_grep raises RetriableError for path escaping workspace root."""
