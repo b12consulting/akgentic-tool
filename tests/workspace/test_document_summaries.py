@@ -252,6 +252,25 @@ class TestTheSummaryMap:
         assert "b.md" not in listed
         assert set(listed) == {"c.md", "d.md", "e.md"}
 
+    def test_a_deleted_record_is_dropped_from_the_map(self, roots: Path) -> None:
+        """A record gone from the directory is gone from the map after the next listing.
+
+        The listing is driven by the glob, so a map that never pruned would still
+        answer correctly — and grow by every record a tree ever had, for the life
+        of the process. This reads the map itself, because no listing can show
+        the difference.
+        """
+        store = YamlDocumentStore()
+        _seed(store)
+        store.list_summaries(TREE_KEY)
+        gone = _record_file("b.md")
+        gone.unlink()
+
+        store.list_summaries(TREE_KEY)
+
+        remembered = store_module._SUMMARIES[gone.parent].files
+        assert set(remembered) == {_record_file(path) for path in FIVE if path != "b.md"}
+
     def test_the_map_is_shared_by_every_store_object(self, roots: Path, parses: list[str]) -> None:
         """One map per process: a second store object over the tree starts warm."""
         _seed(YamlDocumentStore())
@@ -323,12 +342,20 @@ class TestTheSummaryMap:
         nothing in this package writes that way — so it is deliberately not
         asserted. What is asserted is the half that matters: ``get_document``,
         the read every write decides on, sees the new content.
+
+        The record is listed **and** read before the forge, so a memo of either
+        kind is warm when the forged bytes land — one the listing fills, and one
+        ``get_document`` fills for itself behind the same signature check. A
+        spec that only listed first would miss the second.
         """
         store = YamlDocumentStore()
         store.put_document(
             TREE_KEY, DocumentEntry(path="f.md", row=_row("f.md", RagStatus.EMBEDDING))
         )
         store.list_summaries(TREE_KEY)
+        warm = store.get_document(TREE_KEY, "f.md")
+        assert warm is not None and warm.row is not None
+        assert warm.row.status is RagStatus.EMBEDDING
         file = _record_file("f.md")
         before = os.stat(file)
 
