@@ -44,7 +44,7 @@ from tests.conftest import MockActorAddress
 
 
 class _RecordingStore:
-    """A ``VectorStoreService`` double that records the four protocol calls."""
+    """A ``VectorStoreService`` double that records the five protocol calls."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -74,6 +74,17 @@ class _RecordingStore:
         query: Any = None,
     ) -> Any:
         self.calls.append(("search", (collection, query_vector, top_k)))
+        return None
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> Any:
+        self.calls.append(("keyword_search", (collection, query, top_k)))
         return None
 
     def of(self, name: str) -> list[tuple[Any, ...]]:

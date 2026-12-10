@@ -8,8 +8,8 @@ the same mount reads the same cache with **no shared memory** (ADR-051 Decision
 
 **The two halves live in one file, deliberately.** ``documents`` and ``rag_index``
 were keyed identically — the workspace-relative path — and every settle point
-touched both: an index result caches the extraction *and* writes the row, and the
-keyword search leg joins them on ``source_sha == indexed_sha`` and on the
+touched both: an index result caches the extraction *and* writes the row, and a
+reader that needs both joins them on ``source_sha == indexed_sha`` and on the
 extractor version beside it. Two files per
 document would double every write and reintroduce the possibility of the halves
 disagreeing about which bytes they describe. One file, two optional halves,
@@ -67,7 +67,7 @@ the two shipped record models and ``workspace/models.py`` / ``workspace.py`` for
 the digest and :func:`meta_dir_for`. None of those may import this one, or the
 pair becomes a cycle. This module is also deliberately **not** re-exported from
 ``documents/__init__.py``: that package is imported by ``workspace/models.py``,
-so a re-export there would close the cycle at import time. The five public names
+so a re-export there would close the cycle at import time. The six public names
 are re-exported from ``workspace/__init__.py`` instead.
 """
 
@@ -76,15 +76,22 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from akgentic.core.utils.serializer import SerializableBaseModel
 from akgentic.tool.workspace import locks
-from akgentic.tool.workspace.documents.models import DocumentExtract, RagFile, RagStatus
+from akgentic.tool.workspace.documents.models import (
+    DocumentExtract,
+    ExtractSummary,
+    RagFile,
+    RagStatus,
+    RowSummary,
+)
 from akgentic.tool.workspace.models import content_sha
 from akgentic.tool.workspace.workspace import meta_dir_for
 
@@ -102,7 +109,7 @@ tree, which is how a cache silently stops hitting.
 """
 
 DOCUMENT_FILE_SUFFIX = ".yaml"
-"""Suffix of every file this store writes — and what :meth:`list_documents` globs."""
+"""Suffix of every file this store writes — and what a listing globs."""
 
 RECORD_LOCK_PREFIX = "record-"
 """What a document record's lock file is named, before the digest of its path."""
@@ -146,12 +153,77 @@ class DocumentEntry(SerializableBaseModel):
     row: RagFile | None = None
 
 
+class DocumentSummary(BaseModel):
+    """What a listing reads of one record — the path, and each half summarised.
+
+    Every caller of a listing reads a handful of fields per record: the render
+    shows status, chunk count and reason; the eviction pass orders by
+    ``extracted_at`` and weighs ``char_count``; the reaper and the drain select on
+    status and age. None of them reads a body or a chunk list, and the chunk
+    lists are most of a record's bytes. So a listing answers with these, and a
+    caller that goes on to **write** re-reads the whole record first.
+
+    **A plain ``BaseModel``, not a ``SerializableBaseModel``**: it is never
+    persisted, never sent in a message and never reconstructed into a record.
+    **Frozen**, because :class:`YamlDocumentStore`'s summary map hands the same
+    object to every caller in the process.
+
+    Attributes:
+        path: Workspace-relative path of the source document.
+        row: The index row's summary, or ``None`` when the record has no row.
+        extract: The extraction's summary, or ``None`` when it has none.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str
+    row: RowSummary | None = None
+    extract: ExtractSummary | None = None
+
+    @classmethod
+    def of(cls, entry: DocumentEntry) -> DocumentSummary:
+        """Summarise *entry* — the one projection, for every backend and every fake.
+
+        **A deliberate projection of a subset into a model that is never
+        persisted**, so Golden Rule 12 — which governs re-deriving a *persisted*
+        model, where naming fields silently drops the one added later — does not
+        apply. Naming the fields is the point: a summary carries exactly what a
+        listing reads, and a field added to a record does not belong here until a
+        listing caller reads it.
+
+        Args:
+            entry: The record, read whole.
+
+        Returns:
+            Its summary. A half absent from *entry* is absent here too.
+        """
+        row, extract = entry.row, entry.extract
+        return cls(
+            path=entry.path,
+            row=None
+            if row is None
+            else RowSummary(
+                status=row.status,
+                chunk_count=row.chunk_count,
+                reason=row.reason,
+                updated_at=row.updated_at,
+            ),
+            extract=None
+            if extract is None
+            else ExtractSummary(
+                has_body=extract.markdown is not None,
+                char_count=extract.char_count,
+                extracted_at=extract.extracted_at,
+            ),
+        )
+
+
 @runtime_checkable
 class DocumentStore(Protocol):
     """Where one tree's document records live, and the whole of that surface.
 
-    Six methods: read one, write one, remove one, list them all, find the next
-    pending one, and hold one. There is deliberately no "write many" and no
+    Six methods: read one, write one, remove one, list their summaries, find the
+    next pending one, and hold one. There is deliberately no "write many" and no
     transaction — every caller writes one document at a time on its own turn,
     which is what makes a torn write cost one document rather than a batch.
 
@@ -165,7 +237,8 @@ class DocumentStore(Protocol):
     which is two paid embedding runs, and a ``superseded_chunk_ids`` list is lost
     in a whole-file replace, which orphans vectors already paid for. The two
     contended sequences — the pending-spawn claim and the superseded clear — are
-    held; so is ``index_paths``' accounted-for/enqueue pair.
+    held; so are ``index_paths``' accounted-for/enqueue pair and the reaper's
+    re-queue, each on a row re-read inside the hold.
 
     The **extraction** half is deliberately outside that rule — the batch
     counters, ``DocumentCache.fill``, the cache eviction and the stale-marking
@@ -212,15 +285,30 @@ class DocumentStore(Protocol):
         """Remove *path*'s record, if there is one."""
         ...
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
-        """Return every readable record for *tree_key*, in no guaranteed order."""
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
+        """Return a summary of every readable record for *tree_key*.
+
+        The contract every backend honours:
+
+        - **(a)** One summary per readable record. The order is not guaranteed;
+          callers sort.
+        - **(b)** A summary decides **no write**. A caller that writes re-reads
+          the record with :meth:`get_document`, inside the hold where the write
+          is held.
+        - **(c)** A backend may cache summaries. Every answer must reflect every
+          write completed before the call began, except that a network share may
+          lag by its attribute-cache delay. :meth:`get_document` never answers
+          from such a cache, and no read inside a :meth:`hold` does.
+        """
         ...
 
-    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentEntry | None:
-        """Return one record whose row is ``PENDING`` and whose path is not excluded.
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
+        """Return one summary whose row is ``PENDING`` and whose path is not excluded.
 
         The filtered read the drain needs, so that spawning four workers no longer
-        costs four full listings of every record on the tree.
+        costs four full listings of every record on the tree. It answers a
+        summary, under :meth:`list_summaries`' contract: the claim that follows
+        re-reads the row inside its hold.
 
         *exclude* is **required and has no default**: it is what terminates the
         drain's loop after a claim is lost to another process, and a default would
@@ -232,7 +320,7 @@ class DocumentStore(Protocol):
             exclude: Paths this caller has already tried and lost.
 
         Returns:
-            One matching record, in no guaranteed order, or ``None``.
+            One matching summary, in no guaranteed order, or ``None``.
         """
         ...
 
@@ -246,22 +334,175 @@ class DocumentStore(Protocol):
         ...
 
 
+##
+## The summary map — derived, stat-checked, process-wide, and for listings only
+##
+_Signature = tuple[int, int, int]
+"""``(st_ino, st_mtime_ns, st_size)`` — what says a record file has not changed."""
+
+
+class _Remembered(NamedTuple):
+    """One record file's summary, at the signature its bytes were read at."""
+
+    signature: _Signature
+    summary: DocumentSummary | None
+    """``None`` when the file did not parse at that signature."""
+
+
+class _TreeSummaries:
+    """One ``rag/`` directory's remembered summaries, and the lock that serialises them.
+
+    Runtime state only — never a Pydantic field, never persisted, never sent.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.files: dict[Path, _Remembered] = {}
+
+
+_SUMMARIES: dict[Path, _TreeSummaries] = {}
+"""The process-wide map, keyed by a tree's ``rag/`` directory."""
+
+_SUMMARIES_LOCK = threading.Lock()
+"""Guards get-or-create of a tree's entry in :data:`_SUMMARIES`, and nothing else."""
+
+
+def _parse_record(raw: str, file: Path) -> DocumentEntry | None:
+    """Parse one record's text, or answer ``None`` with one WARNING naming *file*.
+
+    **Every record parse in this module goes through here** — a fresh read and a
+    listing alike — so there is one loader to change and one place a parse can
+    be counted.
+    """
+    try:
+        return DocumentEntry.model_validate(yaml.safe_load(raw))
+    except (yaml.YAMLError, ValidationError, TypeError):
+        logger.warning(
+            "Document record %s does not parse — treating it as a miss and leaving it "
+            "in place; the entry is regenerable from the tree",
+            file,
+        )
+        return None
+
+
+def _signature(stat: os.stat_result) -> _Signature:
+    """The three legs a rewrite of a record file moves."""
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+def _tree_summaries(rag_dir: Path) -> _TreeSummaries:
+    """Get or create *rag_dir*'s entry in the process-wide map."""
+    with _SUMMARIES_LOCK:
+        tree = _SUMMARIES.get(rag_dir)
+        if tree is None:
+            tree = _SUMMARIES[rag_dir] = _TreeSummaries()
+        return tree
+
+
+def _summary_of(tree: _TreeSummaries, file: Path) -> DocumentSummary | None:
+    """*file*'s summary: remembered while its signature holds, re-read once it moves.
+
+    The stat by path is a **lookup only**. What is remembered is the signature
+    ``fstat`` reports on the descriptor the bytes are read from, taken before the
+    read: a record replaced between the stat and the open then costs one extra
+    parse next time, never a stale hit. Reading first and stat-ing the path
+    afterwards is the bug this order exists to avoid — a replacement in between
+    pairs the new inode's signature with the old content, and every later listing
+    would serve that content until the next rewrite.
+
+    Raises:
+        OSError: Whatever the stat, the open or the read raised.
+    """
+    remembered = tree.files.get(file)
+    if remembered is not None and remembered.signature == _signature(file.stat()):
+        return remembered.summary
+    with file.open() as handle:
+        signature = _signature(os.fstat(handle.fileno()))
+        raw = handle.read()
+    entry = _parse_record(raw, file)
+    summary = DocumentSummary.of(entry) if entry is not None else None
+    tree.files[file] = _Remembered(signature, summary)
+    return summary
+
+
+def _summary_or_skip(tree: _TreeSummaries, file: Path) -> DocumentSummary | None:
+    """:func:`_summary_of`, with a file that cannot be stat'ed or opened skipped and forgotten.
+
+    No warning, exactly as :meth:`YamlDocumentStore.get_document` misses on such a
+    file: it was most often removed between the glob and the stat.
+    """
+    try:
+        return _summary_of(tree, file)
+    except OSError:
+        tree.files.pop(file, None)
+        return None
+
+
+def _forget(file: Path) -> None:
+    """Drop *file*'s remembered summary, if its tree was ever listed in this process."""
+    with _SUMMARIES_LOCK:
+        tree = _SUMMARIES.get(file.parent)
+    if tree is None:
+        return
+    with tree.lock:
+        tree.files.pop(file, None)
+
+
 class YamlDocumentStore:
     """One YAML file per source document, under ``<meta>/rag/``.
 
-    **Stateless by construction.** It holds nothing per tree — everything comes
-    from *tree_key* on each call — so one instance serves every tree, and two
-    instances in one process are exactly as separate as two processes over one
-    mount. That is what makes the cross-process guard meaningful: it puts through
-    one *object* and reads through another, so nothing in-process can be doing
-    the sharing.
+    **It holds no per-tree state; what it keeps is derived, and shared.**
+    Everything a record says comes from the disk, on each call, under *tree_key*
+    — so one instance serves every tree. What the store keeps is a map of
+    listing summaries, validated by ``(st_ino, st_mtime_ns, st_size)`` on every
+    listing and shared by every instance in the process. It is disposable: drop
+    it and the next listing re-parses.
+
+    - **It answers listings only** — :meth:`list_summaries` and
+      :meth:`next_pending`. :meth:`get_document`, :meth:`put_document`,
+      :meth:`evict` and :meth:`hold` all go to disk, and every read that decides
+      a write is fresh.
+    - **The cross-process guard still means what it meant.** It puts through
+      one object and reads through another; a second process over the same
+      mount builds its own map from the same files, so the sharing is the
+      disk's, never this process's memory.
+
+    **What a listing cannot see, recorded rather than closed:**
+
+    - **A network share.** On NFS a listing may lag another host's write by the
+      client's attribute-cache delay.
+    - **Inode reuse.** Another process may unlink a record and create one at the
+      same path that reuses the inode, within one mtime tick, at the same size;
+      that is not seen until the next change. In-process the case is closed:
+      :meth:`evict` forgets the entry, and every write this package makes is an
+      atomic replace, so a rewrite always moves the inode. Two rewrites between
+      two listings can bring the first inode number back, and then only the same
+      size inside the same mtime tick hides it.
+    - **A forged in-place rewrite** that keeps all three legs is invisible to a
+      listing. Nothing in this package writes that way, and :meth:`get_document`
+      still reads it.
+    - **One entry per tree.** The process map keeps one entry per tree ever
+      listed, possibly empty after pruning, and is not bounded by the number of
+      trees.
+
+    **The lock scope is deliberate, and it is not pinned by a spec.** Each tree's
+    map has a lock, held across the I/O for one whole listing or pending scan of
+    that tree: a second render of the same tree waits for the first — a few
+    milliseconds warm — instead of parsing the same changed file again, which is
+    what "one parse per rewritten record" means under concurrency. Two trees
+    never share a lock. "Thread 2 is blocked" is observable only with a timeout,
+    and a timing spec is false-green on a slow runner — the limit
+    ``TestConcurrentPutsEndWithOneWholeFile`` states for two threads in one
+    interpreter.
 
     **Nothing here raises on a file it cannot read.** A file that does not parse,
     or that :class:`DocumentEntry` rejects, is one WARNING and a miss, and is
     **left in place**: removing a file we cannot read is how a cache turns a bad
     parse into data loss, and the entry is regenerable from the tree anyway. One
     corrupt file therefore costs one re-extraction rather than taking the
-    retrieval capability down.
+    retrieval capability down. A listing remembers such a file as unparseable at
+    its signature, so it is parsed and warned about once per change, not on every
+    agent run.
     """
 
     def get_document(self, tree_key: str, path: str) -> DocumentEntry | None:
@@ -313,11 +554,25 @@ class YamlDocumentStore:
 
         A missing file and a missing directory are both ordinary: eviction runs
         over a cap on a tree that may never have been written to.
-        """
-        self._file(tree_key, path).unlink(missing_ok=True)
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
-        """Return every readable record under *tree_key*'s ``rag/`` directory.
+        **The file's remembered summary is forgotten too.** Pruning on the next
+        listing would drop it anyway; forgetting it here also covers a record
+        evicted and re-created before any listing, whose new file could reuse the
+        old inode number.
+        """
+        file = self._file(tree_key, path)
+        file.unlink(missing_ok=True)
+        _forget(file)
+
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
+        """Return a summary of every readable record under *tree_key*'s ``rag/`` directory.
+
+        **One ``stat`` per record, and a parse only for a record that changed**
+        since this process last read it — its ``(st_ino, st_mtime_ns, st_size)``
+        moved. A warm listing of an unchanged tree parses nothing; one rewritten
+        record costs one parse. Afterwards the entries of **this** tree whose
+        file the glob no longer returned are dropped; no other tree's are
+        touched.
 
         A missing directory is an **empty list**, not an error — a workspace that
         has never read a document has no directory, and that is the ordinary
@@ -328,18 +583,24 @@ class YamlDocumentStore:
         glob's order is the file system's. Every caller that needs an order sorts
         for itself — eviction by ``extract.extracted_at``, the render by ``path``.
         """
-        entries = [self._read(file) for file in self._record_files(tree_key)]
-        return [entry for entry in entries if entry is not None]
+        tree = _tree_summaries(self._rag_dir(tree_key))
+        with tree.lock:
+            files = self._record_files(tree_key)
+            listed = [_summary_or_skip(tree, file) for file in files]
+            for gone in tree.files.keys() - set(files):
+                del tree.files[gone]
+        return [summary for summary in listed if summary is not None]
 
-    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentEntry | None:
-        """Return the first ``PENDING`` record not in *exclude*, reading no further.
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
+        """Return the first ``PENDING`` summary not in *exclude*, looking no further.
 
         **It stops at the first match**, and short-circuiting is the whole of the
-        saving — not a bound. A drain that meets a waiting record early reads one
-        record on a tree of a thousand; one whose only pending path sorts last, or
-        which is offered nothing at all, still walks the directory, exactly as
-        :meth:`list_documents` does. What it never does is *build* the thousand,
-        and it never reads past the record it answers with. The order is the
+        saving — not a bound. It walks the same sorted files through the same
+        summary map as :meth:`list_summaries`: one ``stat`` per record up to the
+        first waiting one, and a parse only for a record that changed since this
+        process last read it. One whose only pending path sorts last, or which is
+        offered nothing at all, still stats the whole directory. It does not
+        prune, because it does not see the whole directory. The order is the
         glob's and no caller may lean on it — the drain asks for *a* pending path,
         never a particular one.
 
@@ -348,14 +609,16 @@ class YamlDocumentStore:
             exclude: Paths the caller has already tried and lost a claim on.
 
         Returns:
-            One matching record, or ``None`` when there is none left.
+            One matching summary, or ``None`` when there is none left.
         """
-        for file in self._record_files(tree_key):
-            entry = self._read(file)
-            if entry is None or entry.path in exclude:
-                continue
-            if entry.row is not None and entry.row.status is RagStatus.PENDING:
-                return entry
+        tree = _tree_summaries(self._rag_dir(tree_key))
+        with tree.lock:
+            for file in self._record_files(tree_key):
+                summary = _summary_or_skip(tree, file)
+                if summary is None or summary.path in exclude:
+                    continue
+                if summary.row is not None and summary.row.status is RagStatus.PENDING:
+                    return summary
         return None
 
     @contextlib.contextmanager
@@ -430,20 +693,16 @@ class YamlDocumentStore:
         return self._rag_dir(tree_key) / f"{content_sha(path.encode())}{DOCUMENT_FILE_SUFFIX}"
 
     def _read(self, file: Path) -> DocumentEntry | None:
-        """Parse one record file, or answer ``None`` and leave it where it is."""
+        """Parse one record file, or answer ``None`` and leave it where it is.
+
+        Always the disk, never the summary map: this is the read every write
+        decides on.
+        """
         try:
             raw = file.read_text()
         except OSError:
             return None
-        try:
-            return DocumentEntry.model_validate(yaml.safe_load(raw))
-        except (yaml.YAMLError, ValidationError, TypeError):
-            logger.warning(
-                "Document record %s does not parse — treating it as a miss and leaving it "
-                "in place; the entry is regenerable from the tree",
-                file,
-            )
-            return None
+        return _parse_record(raw, file)
 
     @staticmethod
     def _atomic_write(target: Path, entry: DocumentEntry) -> None:
@@ -482,8 +741,9 @@ def resolve_document_store() -> DocumentStore:
     empty string.
 
     Returns:
-        A fresh store. It holds no per-tree state, so the caller may share one
-        instance across every tree it binds.
+        A fresh store. The instance holds no per-tree state — the summary map
+        it lists through is process-wide, shared by every instance — so the
+        caller may share one instance across every tree it binds.
 
     Raises:
         KeyError: If the variable names no registered store — a configuration

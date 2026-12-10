@@ -31,9 +31,10 @@ import akgentic.tool.workspace as ws
 # before the move: 102 names. It has grown since, one deliberate addition at a
 # time — among them the four story 45-3 added, the six the workspace path
 # resolver adds (ADR-048 Decision 5), the shared-kind permission's parser story
-# 54-2 adds, and the ``workspace_id`` grammar story 54-6 adds — to 149 names.
-# The package ships on PyPI, so every one of them is a public import path
-# somebody may already depend on.
+# 54-2 adds, the ``workspace_id`` grammar story 54-6 adds, and the three listing
+# summaries story 69-2 adds deliberately — to 152 names. The package ships on
+# PyPI, so every one of them is a public import path somebody may already
+# depend on.
 _WORKSPACE_ALL: frozenset[str] = frozenset(
     {
         "ANONYMOUS",
@@ -185,6 +186,12 @@ _WORKSPACE_ALL: frozenset[str] = frozenset(
         "unified",
         "workspace_actor_name",
         "write_and_diff",
+        # Added by story 69-2, deliberately: a listing answers summaries, and a
+        # ``DocumentStore`` registered outside this package has to build them.
+        # 149 names became 152.
+        "DocumentSummary",
+        "ExtractSummary",
+        "RowSummary",
     }
 )
 

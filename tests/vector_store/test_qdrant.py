@@ -524,3 +524,195 @@ class TestThePointIdDerivationIsUnchanged:
         assert first._point_id(RAG_COLLECTION, "e1") == teamless
         assert second._point_id(RAG_COLLECTION, "e1") == teamless
         assert first._point_id("planning", "e1") != teamless
+
+
+# ---------------------------------------------------------------------------
+# keyword_search — the text index, and the query search's predicate rides in
+# ---------------------------------------------------------------------------
+
+
+def _text_index() -> object:
+    """The full-text index ``create_collection`` asks for on ``text``."""
+    from qdrant_client import models
+
+    return models.TextIndexParams(
+        type=models.TextIndexType.TEXT, tokenizer=models.TokenizerType.WORD, lowercase=True
+    )
+
+
+def _cosine_collection() -> SimpleNamespace:
+    """What ``get_collection`` answers for an existing cosine collection."""
+    from qdrant_client import models
+
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            params=SimpleNamespace(
+                vectors=models.VectorParams(size=1536, distance=models.Distance.COSINE)
+            )
+        )
+    )
+
+
+def _point(ref_id: str, path: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=ref_id,
+        payload={
+            "ref_type": "chunk",
+            "ref_id": ref_id,
+            "text": f"payment {ref_id}",
+            "scope": "u/t",
+            "path": path,
+            "ordinal": 2,
+        },
+    )
+
+
+class TestKeywordSearch:
+    """Read what was *sent*: the double cannot prove what a real Qdrant does with it.
+
+    There is no Qdrant integration test. Whether a real server honours ``MatchText``
+    case-insensitively through the index, and answers a repeated
+    ``create_payload_index`` without error, is asserted here only as the request
+    this backend makes.
+    """
+
+    def _keyword_backend(self, team_id: str | None = "team-42") -> tuple[QdrantBackend, MagicMock]:
+        backend, client = _make_backend(team_id=team_id)
+        client.scroll.return_value = ([], None)
+        client.query_points.return_value = SimpleNamespace(points=[])
+        return backend, client
+
+    def test_a_new_collection_gets_the_text_index(self) -> None:
+        backend, client = _make_backend()
+
+        backend.create_collection("kg", VectorStoreParam())
+
+        client.create_payload_index.assert_called_once_with(
+            collection_name="kg", field_name="text", field_schema=_text_index()
+        )
+
+    def test_an_existing_collection_gets_the_text_index_too(self) -> None:
+        """Every deployment that already holds points predates the index."""
+        backend, client = _make_backend()
+        client.collection_exists.return_value = True
+        client.get_collection.return_value = _cosine_collection()
+
+        backend.create_collection("kg", VectorStoreParam())
+
+        client.create_collection.assert_not_called()
+        client.create_payload_index.assert_called_once_with(
+            collection_name="kg", field_name="text", field_schema=_text_index()
+        )
+
+    def test_creating_twice_asks_for_the_index_twice_and_raises_nothing(self) -> None:
+        backend, client = _make_backend()
+        client.collection_exists.side_effect = [False, True]
+        client.get_collection.return_value = _cosine_collection()
+
+        backend.create_collection("kg", VectorStoreParam())
+        backend.create_collection("kg", VectorStoreParam())
+
+        assert client.create_payload_index.call_count == 2
+        client.create_collection.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("collection", "tenant", "expected_keys"),
+        [
+            ("planning", None, ["team_id", "scope"]),
+            ("workspace_chunks", None, ["scope"]),
+            ("planning", "acme", ["team_id", "tenant", "scope"]),
+            ("workspace_chunks", "acme", ["tenant", "scope"]),
+        ],
+        ids=["team-scoped", "shared", "team-scoped-tenanted", "shared-tenanted"],
+    )
+    def test_the_keyword_filter_carries_the_same_predicates_as_search(
+        self, collection: str, tenant: str | None, expected_keys: list[str]
+    ) -> None:
+        """The isolation-parity spec: the ``must`` leg *is* the filter ``search`` sends.
+
+        Asserting the keys alone would pass if both sides were equally wrong, so the
+        team key is asserted positively on the team-scoped case and absent on the
+        shared one. The tenanted cases hold the tenant leg to the same rule: on a
+        shared collection it is the one isolation leg besides the scope, and a
+        keyword filter built by hand from the scope alone would drop it.
+        """
+        backend, client = self._keyword_backend()
+        backend.create_collection(collection, VectorStoreParam(tenant=tenant))
+
+        backend.search(collection, [0.1, 0.2, 0.3], top_k=5, scope="u/t")
+        backend.keyword_search(collection, "payment", 5, scope="u/t")
+
+        searched = client.query_points.call_args[1]["query_filter"]
+        shared = client.scroll.call_args[1]["scroll_filter"].must[0]
+        assert shared == searched
+        assert _keys(shared) == expected_keys
+
+    def test_each_term_is_a_should_match_text_on_text(self) -> None:
+        from qdrant_client import models
+
+        backend, client = self._keyword_backend()
+        backend.create_collection("planning", VectorStoreParam())
+
+        backend.keyword_search("planning", "payment   terms", 5)
+
+        terms = client.scroll.call_args[1]["scroll_filter"].must[1]
+        assert terms.must is None
+        assert terms.should == [
+            models.FieldCondition(key="text", match=models.MatchText(text="payment")),
+            models.FieldCondition(key="text", match=models.MatchText(text="terms")),
+        ]
+
+    def test_a_prefix_is_applied_client_side_and_pages_until_top_k(self) -> None:
+        backend, client = self._keyword_backend()
+        backend.create_collection("planning", VectorStoreParam())
+        client.scroll.side_effect = [
+            ([_point("off1", "notes/a.md"), _point("off2", "notes/b.md")], "page-2"),
+            ([_point("on1", "reports/a.md"), _point("on2", "reports/b.md")], None),
+        ]
+
+        result = backend.keyword_search("planning", "payment", 2, path_prefix="reports/")
+
+        assert [hit.ref_id for hit in result.hits] == ["on1", "on2"]
+        assert client.scroll.call_count == 2
+        assert client.scroll.call_args_list[1][1]["offset"] == "page-2"
+        assert client.scroll.call_args[1]["with_vectors"] is False
+        hit = result.hits[0]
+        assert (hit.text, hit.scope, hit.path, hit.ordinal, hit.score) == (
+            "payment on1",
+            "u/t",
+            "reports/a.md",
+            2,
+            1.0,
+        )
+
+    def test_a_blank_query_makes_no_call(self) -> None:
+        backend, client = self._keyword_backend()
+        backend.create_collection("planning", VectorStoreParam())
+
+        result = backend.keyword_search("planning", "   ", 5)
+
+        assert result.hits == []
+        client.scroll.assert_not_called()
+
+    def test_a_teamless_backend_refuses_a_team_scoped_keyword_query(self) -> None:
+        backend, client = self._keyword_backend(team_id=None)
+        backend.create_collection("planning", VectorStoreParam())
+
+        with pytest.raises(ValueError, match="without a team_id"):
+            backend.keyword_search("planning", "payment", 5)
+        client.scroll.assert_not_called()
+
+    def test_a_shared_collection_refuses_an_unscoped_keyword_query(self) -> None:
+        backend, client = self._keyword_backend()
+        backend.create_collection("workspace_chunks", VectorStoreParam())
+
+        with pytest.raises(ValueError, match="workspace_chunks"):
+            backend.keyword_search("workspace_chunks", "payment", 5)
+        client.scroll.assert_not_called()
+
+    def test_a_collection_never_created_raises(self) -> None:
+        backend, client = self._keyword_backend()
+
+        with pytest.raises(ValueError, match="does not exist"):
+            backend.keyword_search("planning", "payment", 5)
+        client.scroll.assert_not_called()

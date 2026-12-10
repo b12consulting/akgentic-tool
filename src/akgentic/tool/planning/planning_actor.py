@@ -227,7 +227,7 @@ class PlanActor(Akgent[PlanConfig, PlanManagerState]):
 
         **The slot holds a ``VectorStoreService``, not necessarily a proxy.** The
         four methods this actor calls — ``create_collection``, ``add``,
-        ``remove``, ``search`` — are exactly that protocol, and the store actor
+        ``remove``, ``search`` — are all in that protocol, and the store actor
         and every backend satisfy it with identical signatures, so which one is
         behind the slot changes nothing below this method. (The attribute keeps
         the name ``_vs_proxy``: renaming it to ``_store`` is ~200 mechanical

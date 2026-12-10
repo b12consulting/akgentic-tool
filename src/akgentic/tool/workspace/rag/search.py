@@ -1,4 +1,4 @@
-"""A search, whole — both legs, the fusion and the result, over the records on disk.
+"""A search, whole — both legs, the fusion and the result, asked of the vector store.
 
 **Nothing here holds a card, an actor or a proxy**, and nothing here imports
 ``card/``. The module is a pure function of *(cache, store, params, query)*: the
@@ -12,7 +12,7 @@ moved onto the calling agent's thread in story 55-6 and sat in the capability's
 wiring module; the *keyword* leg, the fusion and the render stayed on
 ``#Workspace`` behind a blocking ask, justified as *"the half whose inputs are
 this actor's state and nothing else"*. That claim was false: the keyword leg
-reads the document records off disk, through a
+then read the document records off disk, through a
 :class:`~akgentic.tool.workspace.documents.cache.DocumentCache` the card already
 holds and built itself. So a search queued behind ``request_exec``,
 ``exec_status`` and every index worker's report, for work that is file reading —
@@ -21,31 +21,40 @@ children a Pydantic card cannot parent, which a search is neither (ADR-053
 Decision 6). Leaving one leg in the wiring module while the other moved here
 would have been the same split in a new place, so both are here.
 
+**Both legs are answered by the vector store** (ADR-063 §1). The keyword leg is
+``VectorStoreService.keyword_search``, over the text the store already holds for
+every indexed chunk — so a search **lists no record**: it costs one embed, two
+store queries and one record read per hit returned, for the hit's coordinates,
+whatever the size of the tree. It used to parse every record of the tree to use
+the few that still carried a cached body; the extraction cache is no longer on
+this path at all.
+
 **A search is still an ask.** Nothing here is ``async``, returns a future, spawns
 a thread or acquires a lock: the calling agent is blocked for exactly as long as
-before, and only the thread that reads the files has changed.
+the two store queries and the reads take.
 
-**A read writes nothing.** The keyword leg reads extraction bodies and chunk
-offsets and writes neither; building a hit reads one row. A write on this path —
-of any kind, in any function here — is a defect until a decision says otherwise.
+**A read writes nothing.** Neither leg writes; building a hit reads one row. A
+write on this path — of any kind, in any function here — is a defect until a
+decision says otherwise.
 
 **This module holds no gate.** The three degradation sentences belong to the
 caller, which is the only layer that knows whether a card is bound at all; see
 :meth:`~akgentic.tool.workspace.rag.RagFactories._rag_search_factory`, where the
 ordering of them is load-bearing. What is here carries :data:`_NO_HITS` as the
-result's ``note`` when retrieval worked and nothing matched, and never raises out
-of a leg.
+result's ``note`` when at least one leg answered and nothing matched,
+:data:`_UNAVAILABLE` when neither leg answered at all, and never raises out of a
+leg.
 """
 
 from __future__ import annotations
 
 import logging
 from enum import StrEnum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, field_serializer
 
-from akgentic.tool.workspace.documents.models import RAG_COLLECTION, RagChunk
+from akgentic.tool.workspace.documents.models import RAG_COLLECTION
 
 if TYPE_CHECKING:
     from akgentic.tool.vector_store.protocol import (
@@ -54,6 +63,7 @@ if TYPE_CHECKING:
         VectorStoreService,
     )
     from akgentic.tool.workspace.documents.cache import DocumentCache
+    from akgentic.tool.workspace.documents.models import RagChunk
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +76,16 @@ _NO_HITS = (
 Deliberately **not** the unavailable sentence: "nothing matched" and "nothing is
 indexed" are different problems with different next steps, and an agent handed
 one sentence for both would retry the query when it should have indexed the tree.
+"""
+
+_UNAVAILABLE = "Retrieval indexing is not available for this workspace."
+"""The ``note`` a search carries when neither leg answered — and the caller's gates' sentence.
+
+Defined here, beside :data:`_NO_HITS`, because a search is now one of the places
+that says it: when both legs *failed* — as opposed to both answering with nothing
+— "nothing matched" would be an assertion about the data made when nothing was
+asked. The capability's wiring imports it from here rather than spelling it
+again, so the gate and the search cannot drift apart on the words.
 """
 
 
@@ -135,10 +155,11 @@ class RagSearchHit(BaseModel):
             The **fused** score is in no field at all; it is spent on the order
             of :attr:`RagSearchResult.hits` and means nothing outside one result.
         match: Which leg answered — see :class:`MatchKind`.
-        text: The chunk's text as the leg supplied it: the vector store's own
-            copy whenever there is a vector hit, which is what keeps a file whose
-            extraction body was evicted both searchable and readable, and the
-            keyword leg's slice only when there is not.
+        text: The chunk's text as the vector store holds it — the vector hit's
+            copy when there is one, the keyword hit's otherwise, and they are the
+            same stored text. It never comes from the extraction cache, which is
+            what keeps a file whose extraction body was evicted both searchable
+            and readable.
     """
 
     path: str
@@ -176,24 +197,6 @@ class RagSearchResult(BaseModel):
     note: str | None = None
 
 
-class _KeywordMatch(NamedTuple):
-    """One chunk the keyword leg hit, with everything its hit needs.
-
-    Carried because a keyword-only hit has no ``SearchHit`` behind it and would
-    otherwise have no text at all — which would make a keyword-only search, the
-    degraded mode this whole design turns on, answer nothing.
-
-    ``chunk_count`` rides along because this leg holds the row while it matches:
-    taking it here costs nothing, and it keeps a keyword-only hit off
-    :func:`_locate_chunk` — and therefore off the disk — entirely.
-    """
-
-    path: str
-    chunk: RagChunk
-    text: str
-    chunk_count: int
-
-
 def search_documents(
     cache: DocumentCache,
     store: VectorStoreService | None,
@@ -206,7 +209,7 @@ def search_documents(
     alpha: float | None = None,
     score_threshold: float = 0.0,
 ) -> RagSearchResult:
-    """Run both legs over *cache*, fuse them, and answer a structured result.
+    """Ask the store for both legs, fuse them, and answer a structured result.
 
     The two legs are combined by the one fusion rule the package shares. The
     vector leg is **not** routed through
@@ -217,17 +220,25 @@ def search_documents(
     workspace's chunks. It also reduces its result to ``{ref_id: score}``,
     discarding the ``SearchHit`` that carries the text a hit answers with and the
     ``path`` / ``ordinal`` its coordinates are looked up by. ``fuse`` and the two
-    constants are what this module reuses.
+    constants are what this module reuses. The keyword leg is an **indicator**
+    to ``fuse`` — keys only — exactly as it was when it ran over the records, so
+    ranking stays one rule across the four backends whatever lexical score each
+    one computes.
 
-    The ``top_k`` budget is spent **after** filtering, so a hit neither leg could
-    supply costs no result slot.
+    **A search lists no record.** *cache* is read once per hit returned, by
+    :func:`_locate_chunk`, for the hit's coordinates; the ``top_k`` budget is
+    spent **after** filtering, so a hit neither leg could supply costs no slot
+    and no read.
 
-    **Every failure degrades and none of them raises.** A vector leg that failed
-    hands back an empty mapping — it has already logged its own warning — and the
-    keyword leg answers alone.
+    **Every failure degrades and none of them raises**, and a failed leg is not
+    an empty one. A leg that failed — or was never asked, because there is no
+    store or no resolved param — answers ``None`` and has already logged its own
+    warning; a leg that answered with nothing answers ``{}``. When **both** legs
+    answered ``None`` the search answers :data:`_UNAVAILABLE`, not
+    :data:`_NO_HITS`: "nothing matched" is not said when nothing was asked.
 
     Args:
-        cache: This tree's document records, as the caller already holds them.
+        cache: This tree's document records, read for the coordinates of each hit.
         store: The engine the caller resolved, or ``None`` when it resolved none.
         resolved: The caller's resolved collection param, whose model and provider
             the query is embedded through, or ``None``.
@@ -242,14 +253,19 @@ def search_documents(
         score_threshold: Minimum **raw** cosine score, applied before fusion.
 
     Returns:
-        A :class:`RagSearchResult` whose ``hits`` are best first, or one with no
-        hits and :data:`_NO_HITS` as its ``note`` when nothing matched.
+        A :class:`RagSearchResult` whose ``hits`` are best first; one with no hits
+        and :data:`_NO_HITS` as its ``note`` when nothing matched; or one with
+        :data:`_UNAVAILABLE` when neither leg answered.
     """
     from akgentic.tool.vector_store.hybrid import DEFAULT_ALPHA, fuse  # noqa: PLC0415
 
     budget = max(top_k, 1)
-    hits = _vector_hits(store, resolved, query, budget, scope, path_prefix, score_threshold)
-    matches = _keyword_leg(cache, query, path_prefix)
+    vector_hits = _vector_hits(store, resolved, query, budget, scope, path_prefix, score_threshold)
+    keyword_hits = _keyword_hits(store, query, budget, scope, path_prefix)
+    if vector_hits is None and keyword_hits is None:
+        return RagSearchResult(note=_UNAVAILABLE)
+    hits = vector_hits or {}
+    matches = keyword_hits or {}
     fused = fuse(
         list(matches),
         {ref_id: hit.score for ref_id, hit in hits.items()},
@@ -273,14 +289,14 @@ def _vector_hits(
     scope: str,
     path_prefix: str,
     score_threshold: float,
-) -> dict[str, SearchHit]:
+) -> dict[str, SearchHit] | None:
     """Embed *query* and search the collection **within this workspace only**.
 
-    **This is the whole external half of a search, and it runs on the calling
-    agent's thread.** Both round trips are here — the embed, and the ``search``
-    that on a cluster backend is a second HTTP call — because moving only the
-    embed would leave a mailbox turn holding one of them, and a guard written
-    against the embedder alone would go vacuous the moment it did.
+    **This is the whole external half of the vector leg, and it runs on the
+    calling agent's thread.** Both round trips are here — the embed, and the
+    ``search`` that on a cluster backend is a second HTTP call — because moving
+    only the embed would leave a mailbox turn holding one of them, and a guard
+    written against the embedder alone would go vacuous the moment it did.
 
     The ``scope`` predicate is mandatory on every workspace query (ADR-045 §5,
     §7) and both predicates go to the backend, so the ``top_k`` budget is never
@@ -291,19 +307,17 @@ def _vector_hits(
     of it.** The actor used to search only once ``create_collection`` had
     succeeded; no card-side signal reproduces that, so a search against a
     collection that was never created reaches the backend and raises. The raise
-    lands in the ``except`` below, yields an empty mapping and one warning — the
-    existing *every failure degrades* contract rather than a new hole. It is also
-    the one state that **still spends**: one embed and one failing ``search`` per
-    query, as it did before the move. What changed is what becomes of the result —
-    the keyword leg answers over the records on disk, where the actor's gate used
-    to discard both round trips and answer its sentence instead.
+    lands in the ``except`` below as a failed leg and one warning — the existing
+    *every failure degrades* contract rather than a new hole. It is also the one
+    state that **still spends**: one embed and one failing ``search`` per query,
+    as it did before the move. The keyword leg's ``keyword_search`` raises there
+    too, so the search answers the unavailable sentence — which is what the
+    actor's gate used to answer, after discarding both round trips.
 
     **The caller's availability gate ahead of this function saves no round
     trip**, and the docstring this one replaces claimed that it did. That gate is
     ``store is not None and resolved is not None`` — precisely the condition the
-    first branch below already short-circuits on, for free. What the hoist saves
-    is the keyword leg's directory scan and parse on a degraded tree, which is
-    worth having and is not an embed.
+    first branch below already short-circuits on, for free.
 
     **It never raises**, including out of building the embedder, which imports an
     optional extra.
@@ -319,12 +333,15 @@ def _vector_hits(
         score_threshold: Minimum **raw** cosine score, applied before fusion.
 
     Returns:
-        ``{ref_id: hit}`` for the hits at or above *score_threshold*, or an empty
-        mapping on any failure.
+        ``{ref_id: hit}`` for the hits at or above *score_threshold*, or ``None``
+        when the leg failed or could not be asked.
     """
     if store is None or resolved is None:
-        logger.warning("Workspace %s: no vector store — searching on the keyword leg alone", scope)
-        return {}
+        logger.warning(
+            "Workspace %s: no vector store or no resolved param — the vector leg is not asked",
+            scope,
+        )
+        return None
     try:
         from akgentic.tool.vector_store.embedding_actor import (  # noqa: PLC0415 — optional extra
             build_embedding_service,
@@ -337,7 +354,7 @@ def _vector_hits(
             logger.warning(
                 "Workspace %s: embedding a search query returned nothing — keyword only", scope
             )
-            return {}
+            return None
         result = store.search(
             RAG_COLLECTION,
             vectors[0],
@@ -351,138 +368,119 @@ def _vector_hits(
             scope,
             exc_info=True,
         )
-        return {}
+        return None
     return {hit.ref_id: hit for hit in result.hits if hit.score >= score_threshold}
 
 
-def _keyword_leg(cache: DocumentCache, query: str, path_prefix: str) -> dict[str, _KeywordMatch]:
-    """Return the chunks whose own slice of their document carries a query term.
+def _keyword_hits(
+    store: VectorStoreService | None,
+    query: str,
+    top_k: int,
+    scope: str,
+    path_prefix: str,
+) -> dict[str, SearchHit] | None:
+    """Ask the store for the chunks whose stored text carries a query term.
 
-    Case-insensitive, over the extraction bodies *cache* holds — no file inside
-    the tree is read and no chunk text is stored anywhere, because a chunk is a
-    pair of offsets into an extraction and never a copy of one.
-
-    **An evicted body contributes nothing and is never sliced** (ADR-045 §3, §4).
-    The search degrades toward vector-only for that file and is never wrong; the
-    file stays ``EMBEDDED`` and its vector hits still render from the store's own
-    copy of the text. This is what makes ``max_documents`` a bound on the
-    extraction cache rather than on the searchable corpus — and it bounds no
-    actor state at all: it is a field of the
-    :class:`~akgentic.tool.workspace.documents.cache.DocumentCache` the card
-    builds, applied over the records on disk.
-
-    **A body that is not the one the offsets were cut from is skipped too.** The
-    two halves have different lifetimes even inside one record: a file re-read
-    after a change holds a new body while its row still describes the old chunk
-    boundaries, and slicing one with the other yields text that belongs to
-    neither. The offsets of such a row are provenance, exactly as an evicted
-    file's are.
-
-    **An extraction is identified by two things, and the second is the
-    extractor.** Bumping ``EXTRACTOR_VERSION`` leaves the source bytes untouched,
-    so ``indexed_sha`` still matches while every cached body is a miss and is
-    re-extracted — and this leg would then slice a *new* extraction with *old*
-    offsets. The two conditions are checked as two statements rather than one
-    conjunction because they are two different staleness stories and a reader has
-    to be able to see which of them fired. A row whose
-    ``indexed_extractor_version`` is ``None`` predates the field and matches any
-    version; a mismatch costs the file its lexical leg and nothing else — the row
-    stays ``EMBEDDED`` and its vector hits still render.
+    The lexical half of a search, answered by
+    :meth:`~akgentic.tool.vector_store.protocol.VectorStoreService.keyword_search`
+    over the text the store holds for **every** indexed chunk — so an exact term
+    in a document nobody read recently is found, and no record is listed or
+    parsed to find it. It needs no embedding, so it answers when the embedder is
+    down. Same scope and prefix as the vector leg, the same ``OVERFETCH``, and
+    on the caller's thread.
 
     The keys are ``chunk_id``s — the key space ``fuse`` combines on, and what
-    ``SearchHit.ref_id`` carries. It is an **indicator** and not a score: a flat
-    substring match is equally good everywhere, which is why ``fuse`` does not
-    normalise this leg.
+    ``SearchHit.ref_id`` carries. They are an **indicator** and not a score:
+    ``fuse`` does not normalise this leg, whatever lexical score a backend sets.
+
+    **It never raises.** A store call that fails is one warning and a failed leg;
+    a blank query (no terms) is no call at all and an answered, empty leg — there
+    is nothing to match, which is not a failure.
 
     Args:
-        cache: This tree's document records.
-        query: What to look for; split on whitespace into terms.
-        path_prefix: Restrict to paths starting with this, or ``""`` for all.
+        store: The engine the caller resolved, or ``None`` when it resolved none.
+        query: What to look for; its whitespace-separated terms are matched.
+        top_k: The result budget, already clamped by the caller.
+        scope: The resolved workspace path every query is scoped to.
+        path_prefix: The caller's prefix, already checked for metacharacters.
 
     Returns:
-        ``{chunk_id: match}`` for every chunk whose own slice carries a term.
+        ``{chunk_id: hit}``, ``{}`` for a blank query, or ``None`` when there is
+        no store to ask or the store call failed.
     """
-    terms = query.lower().split()
-    matches: dict[str, _KeywordMatch] = {}
-    if not terms:
-        return matches
-    for entry in cache.entries():
-        extract, row = entry.extract, entry.row
-        if extract is None or extract.markdown is None:
-            continue
-        if path_prefix and not entry.path.startswith(path_prefix):
-            continue
-        if row is None or row.indexed_sha != extract.source_sha:
-            continue
-        if row.indexed_extractor_version not in (None, extract.extractor_version):
-            continue
-        body = extract.markdown
-        lowered = body.lower()
-        for chunk in row.chunks:
-            if any(term in lowered[chunk.start : chunk.end] for term in terms):
-                matches[chunk.chunk_id] = _KeywordMatch(
-                    path=entry.path,
-                    chunk=chunk,
-                    text=body[chunk.start : chunk.end],
-                    chunk_count=row.chunk_count,
-                )
-    return matches
+    if store is None:
+        return None
+    if not query.split():
+        return {}
+    try:
+        from akgentic.tool.vector_store.hybrid import OVERFETCH  # noqa: PLC0415 — optional extra
+
+        result = store.keyword_search(
+            RAG_COLLECTION,
+            query,
+            top_k * OVERFETCH,
+            scope=scope,
+            path_prefix=path_prefix or None,
+        )
+    except Exception:
+        logger.warning(
+            "Workspace %s: the keyword leg of a search failed — vector only",
+            scope,
+            exc_info=True,
+        )
+        return None
+    return {hit.ref_id: hit for hit in result.hits}
 
 
 def _hit(
-    cache: DocumentCache, hit: SearchHit | None, match: _KeywordMatch | None
+    cache: DocumentCache, vector_hit: SearchHit | None, keyword_hit: SearchHit | None
 ) -> RagSearchHit | None:
     """Build one fused hit — its coordinates, its score, its leg and its text.
 
-    **The text comes from** ``SearchHit.text`` **whenever there is a hit**, never
-    from a slice of the cached body: that is what keeps a file whose body was
-    evicted searchable and readable. A keyword-only hit has no ``SearchHit``
-    behind it, and its text is its own slice — which is present by construction,
-    since matching it is what put it here. It is carried as the leg supplied it,
-    with no strip: there are no blocks to read cleanly any more.
+    **The text is the store's**, from whichever leg supplied the hit — the vector
+    hit's copy when there is one — and never a slice of the extraction cache:
+    that is what keeps a file whose body was evicted searchable and readable. It
+    is carried as the leg supplied it, with no strip: there are no blocks to read
+    cleanly any more.
 
-    **A hit whose row will not resolve is still a hit.** Its coordinates go
-    ``None`` and its ``heading_path`` empty, and ``ordinal`` falls back to what
-    the vector store itself reported — the chunk text is still the answer, and
-    discarding the store's own ordinal would cost the caller the one coordinate
-    it has left.
+    **Every hit is located the same way**, keyword-only included: one
+    :func:`_locate_chunk` read of its row, by the ``path`` and ``ordinal`` the
+    store reported. A hit whose row will not resolve is still a hit. Its
+    coordinates go ``None`` and its ``heading_path`` empty, and ``ordinal`` falls
+    back to what the store itself reported — the chunk text is still the answer,
+    and discarding the store's own ordinal would cost the caller the one
+    coordinate it has left.
 
     Args:
         cache: This tree's document records, for the coordinate lookup.
-        hit: The vector hit, or ``None`` for a keyword-only match.
-        match: The keyword match, or ``None`` for a vector-only hit.
+        vector_hit: The vector hit, or ``None`` for a keyword-only match.
+        keyword_hit: The keyword hit, or ``None`` for a vector-only hit.
 
     Returns:
         The hit, or ``None`` when neither leg supplied anything — which the
         caller skips without spending a result slot.
     """
-    chunk: RagChunk | None
-    chunk_count: int | None
-    if match is not None:
-        path, chunk, chunk_count = match.path, match.chunk, match.chunk_count
-        text = hit.text if hit is not None else match.text
-    elif hit is not None:
-        path = hit.path or ""
-        chunk, chunk_count = _locate_chunk(cache, path, hit.ordinal)
-        text = hit.text
-    else:
+    source = vector_hit if vector_hit is not None else keyword_hit
+    if source is None:
         return None
-    if hit is None:
+    if vector_hit is None:
         kind = MatchKind.KEYWORD
-    elif match is not None:
+    elif keyword_hit is not None:
         kind = MatchKind.HYBRID
     else:
         kind = MatchKind.SEMANTIC
+    path = source.path or ""
+    chunk, chunk_count = _locate_chunk(cache, path, source.ordinal)
     return RagSearchHit(
         path=path,
-        ordinal=chunk.ordinal if chunk is not None else (hit.ordinal if hit is not None else None),
+        ordinal=chunk.ordinal if chunk is not None else source.ordinal,
         chunk_count=chunk_count,
         start_line=chunk.start_line if chunk is not None else None,
         end_line=chunk.end_line if chunk is not None else None,
         heading_path=list(chunk.heading_path) if chunk is not None else [],
-        score=hit.score if hit is not None else None,
+        score=vector_hit.score if vector_hit is not None else None,
         match=kind,
-        text=text,
+        text=source.text,
     )
 
 
@@ -499,10 +497,10 @@ def _locate_chunk(
 
     **The count comes back with the chunk because the row is the expensive
     part.** ``cache.entry(path)`` is a YAML file opened and parsed
-    (``DocumentStore.get_document`` → ``_read``), once per vector hit; fetching
+    (``DocumentStore.get_document`` → ``_read``), once per hit returned —
+    keyword-only hits included, since neither leg holds a row; fetching
     ``chunk_count`` through a second ``entry()`` call would double a search's
-    disk reads for one integer. The keyword leg never comes here at all — it
-    holds the row already and carries the count on ``_KeywordMatch``.
+    disk reads for one integer. These reads are the only ones a search makes.
     """
     if not path or ordinal is None:
         return None, None

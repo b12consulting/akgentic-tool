@@ -40,17 +40,20 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
+import yaml
 from akgentic.core import ActorRegistry
 from akgentic.core.actor_address import ActorAddress
 from akgentic.core.actor_address_impl import ActorAddressImpl
 from akgentic.core.agent import Akgent, AkgentType
 from akgentic.core.agent_config import BaseConfig
 from akgentic.core.agent_state import BaseState
+from pydantic import ValidationError
 from pykka import ActorDeadError
 
 from akgentic.tool import sandbox
 from akgentic.tool.core import ToolState
 from akgentic.tool.sandbox.backend import ExecResult, validate_command
+from akgentic.tool.vector_store.vector import VectorEntry
 from akgentic.tool.workspace.actor import (
     WORKSPACE_ACTOR_ROLE,
     WorkspaceActor,
@@ -60,15 +63,21 @@ from akgentic.tool.workspace.documents.cache import DocumentCache
 from akgentic.tool.workspace.documents.models import (
     DEFAULT_MAX_DOCUMENT_CHARS,
     DEFAULT_MAX_DOCUMENTS,
+    RAG_COLLECTION,
     DocumentExtract,
     RagFile,
 )
-from akgentic.tool.workspace.documents.store import DocumentEntry, YamlDocumentStore
+from akgentic.tool.workspace.documents.store import (
+    RAG_DIR_NAME,
+    DocumentEntry,
+    DocumentSummary,
+    YamlDocumentStore,
+)
 from akgentic.tool.workspace.execution import DEFAULT_EXEC_TIMEOUT_S, RunningExec
 from akgentic.tool.workspace.journal import git_dir_for
 from akgentic.tool.workspace.models import MutationOutcome, Observation, WorkspaceConfig
 from akgentic.tool.workspace.tool import WorkspaceExec, WorkspaceTool
-from akgentic.tool.workspace.workspace import ID_KIND
+from akgentic.tool.workspace.workspace import ID_KIND, meta_dir_for
 from tests.conftest import MockActorAddress
 
 if TYPE_CHECKING:
@@ -1299,6 +1308,38 @@ def factory_for(backend: str, factory: BackendFactory) -> Iterator[list[BackendC
         registry.register_backend(original, replace=True)
 
 
+def seed_store_chunk(
+    card: WorkspaceTool, path: str, text: str, ref_id: str, ordinal: int = 0
+) -> None:
+    """Put one chunk in the store *card* resolved, as the indexing path would.
+
+    A search's keyword leg asks the vector store, not the records on disk (story
+    69-1), so a spec that seeds a record for a search to find seeds the chunk here
+    too. The collection is created first — ``create_collection`` creates or
+    reconfigures — so the seed does not depend on what the bind happened to create:
+    a keyword search on a collection that was never created *fails*, and with the
+    vector leg degraded too that is the unavailable sentence, not a hit.
+    """
+    store = card._vector_store
+    resolved = card._resolved_store
+    assert store is not None and resolved is not None, "the card resolved no store"
+    store.create_collection(RAG_COLLECTION, resolved)
+    store.add(
+        RAG_COLLECTION,
+        [
+            VectorEntry(
+                ref_type="workspace_chunk",
+                ref_id=ref_id,
+                text=text,
+                vector=[1.0] * resolved.dimension,
+                scope=card._workspace_path,
+                path=path,
+                ordinal=ordinal,
+            )
+        ],
+    )
+
+
 ##
 ## The document store — reading an actor's records back off the disk
 ##
@@ -1349,7 +1390,13 @@ def cache_of(actor: WorkspaceActor) -> DocumentCache:
 
 
 def store_of(target: WorkspaceActor | DocumentCache) -> YamlDocumentStore:
-    """A second store object over *target*'s tree — never the one it was given."""
+    """A second store object over *target*'s tree — never the one it was given.
+
+    **It shares the process-wide summary map with the first one, by design**:
+    that map answers listings only. Every ``get_document`` and ``put_document``
+    through it goes to disk, which is what a read-back here relies on — and the
+    record oracle, :func:`stored_entries`, does not list through it at all.
+    """
     return YamlDocumentStore()
 
 
@@ -1364,10 +1411,22 @@ def tree_key_of(target: WorkspaceActor | DocumentCache) -> str:
 
 
 def stored_entries(target: WorkspaceActor | DocumentCache) -> dict[str, DocumentEntry]:
-    """Every record on disk for *target*'s tree, keyed by path."""
-    return {
-        entry.path: entry for entry in store_of(target).list_documents(tree_key_of(target))
-    }
+    """Every record on disk for *target*'s tree, keyed by path — read straight off the files.
+
+    **The oracle never goes through the store's listing or its summary map.** It
+    globs ``<meta>/rag/*.yaml``, loads each file and validates it, skipping one
+    that does not parse — the shape ``YamlDocumentStore._read`` has — so an
+    assertion made through it cannot agree with a bug in the code under test by
+    sharing that code.
+    """
+    entries: dict[str, DocumentEntry] = {}
+    for file in sorted((meta_dir_for(tree_key_of(target)) / RAG_DIR_NAME).glob("*.yaml")):
+        try:
+            entry = DocumentEntry.model_validate(yaml.safe_load(file.read_text()))
+        except (OSError, yaml.YAMLError, ValidationError, TypeError):
+            continue
+        entries[entry.path] = entry
+    return entries
 
 
 def stored_rows(target: WorkspaceActor | DocumentCache) -> dict[str, RagFile]:
@@ -1440,7 +1499,8 @@ class RecordingDocumentStore:
         puts: ``(tree_key, path)`` for every ``put_document``, in order.
         evicted: ``(tree_key, path)`` for every ``evict``, in order.
         gets: ``(tree_key, path)`` for every ``get_document``, in order.
-        listings: ``tree_key`` for every ``list_documents``, in order.
+        listings: ``tree_key`` for every ``list_summaries``, in order — the
+            listing, whatever it answers.
         pending_calls: ``(tree_key, exclude)`` for every ``next_pending``, in
             order. What "the drain performs no full listing" is asserted on,
             beside an empty :attr:`listings`.
@@ -1475,11 +1535,11 @@ class RecordingDocumentStore:
         self.evicted.append((tree_key, path))
         self._inner.evict(tree_key, path)
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
         self.listings.append(tree_key)
-        return self._inner.list_documents(tree_key)
+        return self._inner.list_summaries(tree_key)
 
-    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentEntry | None:
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
         self.pending_calls.append((tree_key, exclude))
         return self._inner.next_pending(tree_key, exclude)
 
@@ -1491,6 +1551,87 @@ class RecordingDocumentStore:
                 yield
         finally:
             self.holds.append(("exit", path))
+
+
+AfterListing = Callable[[YamlDocumentStore, str], bool]
+"""``(inner, tree_key) -> acted`` — run after a listing has answered."""
+
+InHold = Callable[[YamlDocumentStore, str, str], bool]
+"""``(inner, tree_key, path) -> acted`` — run inside a hold, before it yields."""
+
+AfterPut = Callable[[YamlDocumentStore, str, str], bool]
+"""``(inner, tree_key, path) -> acted`` — run after a put has landed."""
+
+
+class InterloperStore:
+    """A real :class:`YamlDocumentStore`, plus another writer at three chosen moments.
+
+    The device for "a record rewritten **between** a listing and the write that
+    follows it is seen by the write". Each hook is handed the **inner** store, so
+    what it writes is a real record on disk that the caller's own fresh read will
+    meet — and a write it makes never re-enters a hook.
+
+    - ``after_listing`` runs once a ``list_summaries`` has answered: another
+      process writing after this one listed.
+    - ``in_hold`` runs inside ``hold``, **before** it yields: another process that
+      settled the record before this one got the lock, which is exactly the
+      window a held re-read exists to close.
+    - ``after_put`` runs after a ``put_document`` has landed: a write landing
+      between two of the caller's own writes.
+
+    **A hook fires once unless told otherwise**, and "fired" means it acted: a
+    hook returns whether it did, so one waiting for a particular path can decline
+    every other call and stay armed. ``repeat=True`` keeps every hook armed.
+
+    Every method is written out by hand, as on :class:`RecordingDocumentStore`:
+    ``@runtime_checkable`` checks names only. Installed with
+    ``actor.configure_document_cache(DocumentCache(...))``, as ``_ClaimStealer``
+    is, or handed to a ``DocumentCache`` directly.
+    """
+
+    def __init__(
+        self,
+        *,
+        after_listing: AfterListing | None = None,
+        in_hold: InHold | None = None,
+        after_put: AfterPut | None = None,
+        repeat: bool = False,
+    ) -> None:
+        self._inner = YamlDocumentStore()
+        self._after_listing = after_listing
+        self._in_hold = in_hold
+        self._after_put = after_put
+        self._repeat = repeat
+
+    def get_document(self, tree_key: str, path: str) -> DocumentEntry | None:
+        return self._inner.get_document(tree_key, path)
+
+    def put_document(self, tree_key: str, entry: DocumentEntry) -> None:
+        self._inner.put_document(tree_key, entry)
+        hook = self._after_put
+        if hook is not None and hook(self._inner, tree_key, entry.path) and not self._repeat:
+            self._after_put = None
+
+    def evict(self, tree_key: str, path: str) -> None:
+        self._inner.evict(tree_key, path)
+
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
+        listed = self._inner.list_summaries(tree_key)
+        hook = self._after_listing
+        if hook is not None and hook(self._inner, tree_key) and not self._repeat:
+            self._after_listing = None
+        return listed
+
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
+        return self._inner.next_pending(tree_key, exclude)
+
+    @contextmanager
+    def hold(self, tree_key: str, path: str) -> Iterator[None]:
+        with self._inner.hold(tree_key, path):
+            hook = self._in_hold
+            if hook is not None and hook(self._inner, tree_key, path) and not self._repeat:
+                self._in_hold = None
+            yield
 
 
 def watch_store(actor: WorkspaceActor) -> RecordingDocumentStore:

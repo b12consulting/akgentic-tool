@@ -65,15 +65,15 @@ from akgentic.tool.workspace.documents.store import DocumentEntry
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
-    from akgentic.tool.workspace.documents.store import DocumentStore
+    from akgentic.tool.workspace.documents.store import DocumentStore, DocumentSummary
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["DocumentCache"]
 
 
-def _extracted_at(entry: DocumentEntry) -> datetime:
-    """Sort key for the eviction pass — when *entry*'s body was last extracted.
+def _extracted_at(summary: DocumentSummary) -> datetime:
+    """Sort key for the eviction pass — when *summary*'s body was last extracted.
 
     **This is where recency lives.** A map's insertion order used to be the LRU,
     refreshed by a fill and by a hit; on disk there is no order at all, so the
@@ -81,9 +81,9 @@ def _extracted_at(entry: DocumentEntry) -> datetime:
     sorts oldest, which is correct: it has nothing left for either cap to
     reclaim, so it must never displace one that has.
     """
-    if entry.extract is None:
+    if summary.extract is None:
         return datetime.min.replace(tzinfo=UTC)
-    return entry.extract.extracted_at
+    return summary.extract.extracted_at
 
 
 class DocumentCache:
@@ -143,12 +143,13 @@ class DocumentCache:
             return
         store.put_document(self.tree_key, entry)
 
-    def entries(self) -> list[DocumentEntry]:
-        """Every stored record for this tree, in no guaranteed order.
+    def summaries(self) -> list[DocumentSummary]:
+        """A summary of every stored record for this tree, in no guaranteed order.
 
-        **One listing serves all its callers** — the drain, the render, the
-        keyword leg and the eviction pass — because one file carries both halves
-        of a document.
+        **Summaries, never records**, and deliberately not named ``entries``: a
+        caller that wants records must not get summaries under the old name. A
+        summary decides no write — a caller that writes re-reads the record with
+        :meth:`entry` first, inside the hold where the write is held.
 
         Callers that need an order sort for themselves: a directory glob's order
         is the file system's, and leaning on it is how a render stops being
@@ -157,7 +158,7 @@ class DocumentCache:
         store = self.store
         if store is None:
             return []
-        return store.list_documents(self.tree_key)
+        return store.list_summaries(self.tree_key)
 
     def hold(self, path: str) -> AbstractContextManager[None]:
         """Serialise *path*'s record against every other process, for the block.
@@ -175,8 +176,8 @@ class DocumentCache:
             return nullcontext()
         return store.hold(self.tree_key, path)
 
-    def next_pending(self, exclude: frozenset[str]) -> DocumentEntry | None:
-        """One record waiting to be claimed, or ``None`` — never a whole listing."""
+    def next_pending(self, exclude: frozenset[str]) -> DocumentSummary | None:
+        """One record waiting to be claimed, summarised, or ``None`` — never a whole listing."""
         store = self.store
         if store is None:
             return None
@@ -300,13 +301,23 @@ class DocumentCache:
         system's, and evicting on it would evict an arbitrary document while
         looking exactly like an LRU.
 
+        **Victims are chosen from summaries; each is written from a fresh read.**
         :func:`~akgentic.tool.workspace.documents.models.evict_document_bodies`
-        is consumed **unchanged**: the same signature, the same two caps and the
-        same flat return. What changed is only how its verdict is applied — a
-        path it removed from the mapping lost its whole entry to the row cap and
-        goes through :meth:`forget_extract`; a path still present whose
-        ``markdown`` it nulled is written back with the body dropped and its row
-        untouched.
+        keeps the same two caps, the same two remedies and the same flat return,
+        over :class:`~akgentic.tool.workspace.documents.models.ExtractSummary`
+        objects rather than extracts — so choosing parses no body. Its verdict is
+        then applied **one victim at a time, in its order**: the victim's record
+        is re-read, and skipped unless its ``extracted_at`` is still the one the
+        listing saw — a body refilled since is the newest, not the oldest, and its
+        own fill re-applies the caps. A path the evictor removed from the mapping
+        lost its whole entry to the row cap and goes through
+        :meth:`forget_extract`; a path still present is written back from the
+        fresh read with the body dropped, keeping a row written since the listing.
+        Never read every victim first and write afterwards: a row landing on a
+        later victim between those would be overwritten.
+
+        **It stays unheld**, as the whole extraction half does (see the Protocol
+        docstring in :mod:`akgentic.tool.workspace.documents.store`).
 
         **The caps are this object's, not the actor's config's.** They are
         derived by the card from the backend the collection really resolves to,
@@ -317,21 +328,26 @@ class DocumentCache:
         Args:
             filled: The path whose fill triggered this, for the log line.
         """
-        entries = {entry.path: entry for entry in sorted(self.entries(), key=_extracted_at)}
-        documents = {
-            path: entry.extract for path, entry in entries.items() if entry.extract is not None
+        listed = {
+            summary.path: summary.extract
+            for summary in sorted(self.summaries(), key=_extracted_at)
+            if summary.extract is not None
         }
+        remaining = dict(listed)
         evicted = evict_document_bodies(
-            documents,
+            remaining,
             max_documents=self.max_documents,
             max_document_chars=self.max_document_chars,
         )
         for path in evicted:
-            remaining = documents.get(path)
-            if remaining is None:
+            fresh = self.entry(path)
+            if fresh.extract is None or fresh.extract.extracted_at != listed[path].extracted_at:
+                continue
+            if path not in remaining:
                 self.forget_extract(path)
             else:
-                self.save(entries[path].model_copy(update={"extract": remaining}))
+                dropped = fresh.extract.model_copy(update={"markdown": None})
+                self.save(fresh.model_copy(update={"extract": dropped}))
         if evicted:
             # One line per fill, never one per path, and DEBUG rather than INFO:
             # on a workspace sitting at either cap this fires on every fill, and

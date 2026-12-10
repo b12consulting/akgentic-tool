@@ -55,7 +55,7 @@ as the creation, so a stored card that names `weaviate` explicitly and is *then*
 not take its whole team down for a cluster nothing will ever open.
 
 The consumer actor then resolves an **engine**, not a proxy. The four methods it calls —
-`create_collection`, `add`, `remove`, `search` — are exactly `VectorStoreService`, which the store
+`create_collection`, `add`, `remove`, `search` — are all in `VectorStoreService`, which the store
 actor and every backend satisfy with identical signatures, so nothing below the branch can tell
 them apart:
 
@@ -137,9 +137,12 @@ a field — see *The environment picks the backend* below. A card only overrides
 `PlanningTool` creates `planning`, `KnowledgeGraphTool` creates `knowledge_graph`. The
 `VectorStoreParam` therefore lives on the *consumer* card, not here.
 
-**Keyword search.** The backends answer pure similarity queries — `search` takes a vector and
-nothing else, and neither backend is ever asked for text. The lexical half of a hybrid search runs
-in the calling actor, over its own authoritative state. See below for why.
+**Keyword search.** `search` takes a vector and nothing else. A backend also answers
+`keyword_search` — a lexical match over the text it stores for every chunk, under exactly the
+predicates `search` applies (`scope`, `path_prefix`, team or tenant isolation) and with no
+embedding. The workspace retrieval search asks it for its lexical leg. The knowledge-graph and
+planning actors do not: their lexical half still runs in the calling actor, over its own
+authoritative state. See below for why.
 
 ---
 
@@ -221,10 +224,10 @@ The Weaviate helpers live in the Weaviate backend module, not the package root, 
 ## Pluggable backends
 
 A backend is any object satisfying the `VectorStoreService` protocol (`create_collection`, `add`,
-`remove`, `search`). Backends register themselves by name; the actor resolves and routes to them
-through the registry and **never switches on a backend string**, so adding one needs no edit to the
-actor or the protocol. `inmemory`, `weaviate`, and `qdrant` are just the three built-ins, each
-registered the same way a third party would register its own.
+`remove`, `search`, `keyword_search`). Backends register themselves by name; the actor resolves
+and routes to them through the registry and **never switches on a backend string**, so adding one
+needs no edit to the actor or the protocol. `inmemory`, `weaviate`, and `qdrant` are just the
+three built-ins, each registered the same way a third party would register its own.
 
 ### The capability table
 
@@ -263,6 +266,7 @@ class PineconeBackend:                       # satisfies VectorStoreService stru
     def add(self, collection, entries): ...
     def remove(self, collection, ref_ids): ...
     def search(self, collection, query_vector, top_k, query=None): ...
+    def keyword_search(self, collection, query, top_k, scope=None, path_prefix=None): ...
 
 register_backend(BackendSpec(
     name="pinecone",
@@ -383,7 +387,9 @@ backend seam would make the same data rank differently on the two backends — d
 production on Weaviate. It also could not reproduce today's recall: the embedded text is
 `f"{entity.name}: {entity.description}"`, which omits `entity_type`, and ingest is best-effort, so
 BM25 over the stored `text` would silently miss what the in-process scan finds. Revisit when the
-store is an authoritative index of the graph rather than a lossy projection of it.
+store is an authoritative index of the graph rather than a lossy projection of it. (The workspace
+search is the opposite case: its stored text *is* the chunk, so its lexical leg is the backend's
+`keyword_search`, and only the fusion stays here.)
 
 ---
 
