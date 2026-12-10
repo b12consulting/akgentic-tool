@@ -657,8 +657,8 @@ class _BlockingDocumentStore(YamlDocumentStore):
 
     ``get_document`` is the one record read a search still makes — one per hit,
     through ``_locate_chunk`` — since story 69-1 took the listing out of it. A
-    seam left on ``list_documents`` would never be reached, and the count would
-    stay at zero for a reason that has nothing to do with the mailbox.
+    seam left on the listing would never be reached, and the count would stay at
+    zero for a reason that has nothing to do with the mailbox.
 
     Registered through ``DOCUMENT_STORE_CLASSES``, which the store module
     documents as a mutable injection window — the shape ``factory_for`` already

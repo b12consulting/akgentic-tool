@@ -1137,10 +1137,11 @@ class RagFactories:
         **No mailbox, and no tree walk.** This runs on every turn of every agent
         carrying the card, and it used to be an ask — so a display queued behind
         exec dispatch and every index worker's report. It is one directory scan of
-        ``<meta>/rag/`` and one parse per record now, bounded by
-        ``max_documents``, on the calling agent's own thread; no file **inside**
-        the tree is opened and no ``stat`` per candidate is spent, which is the
-        property that keeps the filesystem off the hot path.
+        ``<meta>/rag/`` and one ``stat`` per record now, plus a parse only for a
+        record that changed since this process last read it, on the calling
+        agent's own thread; no file **inside** the tree is opened and no ``stat``
+        per candidate is spent, which is the property that keeps the filesystem
+        off the hot path.
 
         Args:
             params: The render cap, captured here at ``get_context_states`` time.

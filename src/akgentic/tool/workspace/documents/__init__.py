@@ -49,10 +49,12 @@ from akgentic.tool.workspace.documents.models import (
     IN_MEMORY_MAX_DOCUMENTS,
     RAG_COLLECTION,
     DocumentExtract,
+    ExtractSummary,
     NewFileMessage,
     RagChunk,
     RagFile,
     RagStatus,
+    RowSummary,
     derived_document_caps,
 )
 
@@ -65,9 +67,11 @@ __all__ = [
     "IN_MEMORY_MAX_DOCUMENT_CHARS",
     "RAG_COLLECTION",
     "DocumentExtract",
+    "ExtractSummary",
     "NewFileMessage",
     "RagChunk",
     "RagFile",
     "RagStatus",
+    "RowSummary",
     "derived_document_caps",
 ]

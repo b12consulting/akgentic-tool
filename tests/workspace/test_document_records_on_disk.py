@@ -57,7 +57,11 @@ from akgentic.tool.workspace.documents.models import (
     RagFile,
     RagStatus,
 )
-from akgentic.tool.workspace.documents.store import DocumentEntry, YamlDocumentStore
+from akgentic.tool.workspace.documents.store import (
+    DocumentEntry,
+    DocumentSummary,
+    YamlDocumentStore,
+)
 from akgentic.tool.workspace.models import (
     WorkspaceConfig,
     content_sha,
@@ -71,6 +75,7 @@ from akgentic.tool.workspace.rag.worker import (
 from tests.workspace.conftest import (
     HANDSHAKE_TIMEOUT_S,
     WORKSPACE_PATH,
+    InterloperStore,
     attach_store,
     cache_of,
     factory_for,
@@ -135,15 +140,17 @@ class _CapturingStore:
     def evict(self, tree_key: str, path: str) -> None:
         self._held.pop((tree_key, path), None)
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
-        return [entry for (key, _), entry in self._held.items() if key == tree_key]
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
+        return [
+            DocumentSummary.of(entry) for (key, _), entry in self._held.items() if key == tree_key
+        ]
 
-    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentEntry | None:
-        for entry in self.list_documents(tree_key):
-            if entry.path in exclude or entry.row is None:
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
+        for (key, _), entry in self._held.items():
+            if key != tree_key or entry.path in exclude or entry.row is None:
                 continue
             if entry.row.status is RagStatus.PENDING:
-                return entry
+                return DocumentSummary.of(entry)
         return None
 
     @contextmanager
@@ -185,7 +192,7 @@ def harness(workspace_tree: Path, monkeypatch: pytest.MonkeyPatch) -> RagHarness
 
 
 def _on_disk(actor: WorkspaceActor, path: str) -> DocumentEntry:
-    """*path*'s record, read through a **second** store object. Never the actor's own."""
+    """*path*'s record, read straight off the disk. Never through the actor's own store."""
     entry = stored_entries(actor).get(path)
     assert entry is not None, f"nothing on disk for {path}"
     return entry
@@ -707,6 +714,39 @@ class TestTheReaperCoversEveryAbandonedRow:
             if row.status in (RagStatus.EXTRACTION, RagStatus.SPLITTING)
         } == {"pending.md", "extraction.md", "splitting.md", "embedding.md"}
 
+    def test_a_row_settled_after_the_listing_is_not_re_queued(self, harness: RagHarness) -> None:
+        """A record rewritten between a listing and a held read-modify-write is seen by the write.
+
+        ``a.md`` is listed at ``EMBEDDING`` past the bound — a candidate. A worker
+        in another process settles it before this one gets the record's lock: the
+        interloper writes it ``EMBEDDED``, fresh, with its chunks, inside the hold
+        and before it yields. The re-queue must decide on that row, not on the
+        one the listing saw, or a finished file goes back to ``PENDING``.
+        """
+        past = datetime.now(UTC) - timedelta(seconds=EMBEDDING_STALE_AFTER_S + 1)
+        seed_row(
+            harness.actor,
+            "a.md",
+            _row(RagStatus.EMBEDDING, past).model_copy(update={"path": "a.md"}),
+        )
+        settled = _row(RagStatus.EMBEDDED, datetime.now(UTC)).model_copy(update={"path": "a.md"})
+
+        def settle_a(inner: YamlDocumentStore, tree_key: str, path: str) -> bool:
+            if path != "a.md":
+                return False
+            existing = inner.get_document(tree_key, path)
+            assert existing is not None
+            inner.put_document(tree_key, existing.model_copy(update={"row": settled}))
+            return True
+
+        harness.actor.configure_document_cache(
+            DocumentCache(InterloperStore(in_hold=settle_a), WORKSPACE_PATH, 3, 100)
+        )
+
+        assert harness.actor.reap_abandoned_rows() is False
+
+        assert _row_on_disk(harness.actor, "a.md") == settled
+
     def test_a_subclass_row_survives_the_re_queue_whole(self, harness: RagHarness) -> None:
         """Golden Rule 12: a copy-and-override, never a rebuild naming today's fields."""
         past = datetime.now(UTC) - timedelta(seconds=EMBEDDING_STALE_AFTER_S + 1)
@@ -822,6 +862,89 @@ class TestEvictionOrdersByExtractedAt:
         survivor = _on_disk(actor, "a.md")
         assert survivor.extract is not None and survivor.extract.markdown is None
         assert survivor.row is not None and survivor.row.status is RagStatus.EMBEDDED
+
+    def _interloped(self, actor: WorkspaceActor, interloper: InterloperStore) -> DocumentCache:
+        """*actor*'s caps over *interloper*, announced the way a card announces a cache."""
+        current = cache_of(actor)
+        actor.configure_document_cache(
+            DocumentCache(
+                interloper, WORKSPACE_PATH, current.max_documents, current.max_document_chars
+            )
+        )
+        return cache_of(actor)
+
+    def test_a_row_written_while_the_caps_are_applied_survives(
+        self, workspaces_root: Path
+    ) -> None:
+        """Each victim is read fresh, one at a time — never all of them before the first write.
+
+        ``z.md`` and ``m.md`` both lose their body to ``a.md``'s fill, ``z.md``
+        first. Between those two writes another writer puts an index row on
+        ``m.md``; ``m.md``'s body drop must be made on a record read after that,
+        or the row it never saw is written away.
+        """
+        actor = _capped_actor(max_documents=10, max_document_chars=100)
+        base = self._base()
+        for name, minutes in (("z.md", 1), ("m.md", 2)):
+            seed_extract(
+                actor,
+                name,
+                self._extract(name, base, minutes).model_copy(
+                    update={"markdown": name[0] * 60, "char_count": 60}
+                ),
+            )
+        settled = RagFile(path="m.md", status=RagStatus.EMBEDDED, indexed_sha="x", updated_at=base)
+
+        def row_onto_m(inner: YamlDocumentStore, tree_key: str, path: str) -> bool:
+            if path != "z.md":
+                return False
+            existing = inner.get_document(tree_key, "m.md")
+            assert existing is not None
+            inner.put_document(tree_key, existing.model_copy(update={"row": settled}))
+            return True
+
+        cache = self._interloped(actor, InterloperStore(after_put=row_onto_m))
+
+        cache.fill("a.md", content_sha(b"a"), EXTRACTOR_VERSION, "a" * 60)
+
+        docs = stored_docs(actor)
+        assert docs["z.md"].markdown is None
+        assert docs["a.md"].markdown == "a" * 60
+        survivor = _on_disk(actor, "m.md")
+        assert survivor.extract is not None and survivor.extract.markdown is None
+        assert survivor.row == settled, "the row written between two body drops was lost"
+
+    def test_a_victim_refilled_after_the_listing_keeps_its_new_body(
+        self, workspaces_root: Path
+    ) -> None:
+        """A victim whose ``extracted_at`` moved since the listing is not this pass's to drop.
+
+        Another writer re-extracts ``z.md`` — the oldest body, so the victim —
+        between the listing that chose it and the write that would drop it. The
+        body on disk is then not the one the pass decided about.
+        """
+        actor = _capped_actor(max_documents=10, max_document_chars=100)
+        base = self._base()
+        seed_extract(
+            actor,
+            "z.md",
+            self._extract("z.md", base, 1).model_copy(
+                update={"markdown": "z" * 60, "char_count": 60}
+            ),
+        )
+        refilled = self._extract("z.md", base, 1).model_copy(
+            update={"markdown": "Z" * 60, "char_count": 60, "extracted_at": datetime.now(UTC)}
+        )
+
+        def refill_z(inner: YamlDocumentStore, tree_key: str) -> bool:
+            inner.put_document(tree_key, DocumentEntry(path="z.md", extract=refilled))
+            return True
+
+        cache = self._interloped(actor, InterloperStore(after_listing=refill_z))
+
+        cache.fill("c.md", content_sha(b"c"), EXTRACTOR_VERSION, "c" * 60)
+
+        assert stored_docs(actor)["z.md"].markdown == "Z" * 60, "the refilled body was dropped"
 
     def test_a_document_over_the_char_cap_drops_its_own_body(
         self, workspaces_root: Path
@@ -990,7 +1113,7 @@ def _record_writers(source: str) -> list[str]:
     strictly narrower, because a write now has exactly one shape: a call.
 
     Reads are not writes and are deliberately not counted: ``get_document`` and
-    ``list_documents`` may be called from anywhere.
+    ``list_summaries`` may be called from anywhere.
     """
     tree = ast.parse(source)
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -1076,7 +1199,7 @@ class TestOnlyTheKnownFunctionsWriteARecord:
         source = (
             "def reads(self):\n"
             "    a = self.store.get_document('k', 'p')\n"
-            "    b = self.store.list_documents('k')\n"
+            "    b = self.store.list_summaries('k')\n"
             "def saves(self): self.save(entry)\n"
             "def bypasses(self): self.store.put_document('k', entry)\n"
             "def removes(self): self.store.evict('k', 'p')\n"

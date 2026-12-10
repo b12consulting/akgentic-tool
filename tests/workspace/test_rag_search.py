@@ -82,7 +82,11 @@ from akgentic.tool.workspace.documents.models import (
     RagStatus,
     chunk_id,
 )
-from akgentic.tool.workspace.documents.store import DocumentEntry, YamlDocumentStore
+from akgentic.tool.workspace.documents.store import (
+    DocumentEntry,
+    DocumentSummary,
+    YamlDocumentStore,
+)
 from akgentic.tool.workspace.models import WorkspaceConfig, content_sha
 from akgentic.tool.workspace.rag.params import WorkspaceRagIndex, WorkspaceRagSearch
 from akgentic.tool.workspace.rag.search import (
@@ -1403,7 +1407,7 @@ class TestTheReadBudget:
 
         Twenty files carry the term, so a search that listed or read the tree
         would show it here. Listing is spied on twice: at the store's class, which
-        any listing reaches, and on the card's cache, whose ``entries()`` is the
+        any listing reaches, and on the card's cache, whose ``summaries()`` is the
         only listing call a search could make.
         """
         for number in range(20):
@@ -1416,24 +1420,24 @@ class TestTheReadBudget:
         listings: list[str] = []
         entries_calls: list[None] = []
         reads: list[str] = []
-        list_documents = YamlDocumentStore.list_documents
-        entries = cache.entries
+        list_summaries = YamlDocumentStore.list_summaries
+        summaries = cache.summaries
         entry = cache.entry
 
-        def counting_listing(store: YamlDocumentStore, tree_key: str) -> list[DocumentEntry]:
+        def counting_listing(store: YamlDocumentStore, tree_key: str) -> list[DocumentSummary]:
             listings.append(tree_key)
-            return list_documents(store, tree_key)
+            return list_summaries(store, tree_key)
 
-        def counting_entries() -> list[DocumentEntry]:
+        def counting_summaries() -> list[DocumentSummary]:
             entries_calls.append(None)
-            return entries()
+            return summaries()
 
         def counting_entry(path: str) -> DocumentEntry:
             reads.append(path)
             return entry(path)
 
-        monkeypatch.setattr(YamlDocumentStore, "list_documents", counting_listing)
-        monkeypatch.setattr(cache, "entries", counting_entries)
+        monkeypatch.setattr(YamlDocumentStore, "list_summaries", counting_listing)
+        monkeypatch.setattr(cache, "summaries", counting_summaries)
         monkeypatch.setattr(cache, "entry", counting_entry)
 
         answer = search.run("payment", top_k=3)

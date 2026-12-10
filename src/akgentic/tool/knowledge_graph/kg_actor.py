@@ -155,7 +155,7 @@ class KnowledgeGraphActor(Akgent[KnowledgeGraphConfig, KnowledgeGraphState]):
         """Resolve this actor's storage engine and create the KG collection.
 
         **The slot holds a ``VectorStoreService``, not necessarily a proxy.** The
-        four methods this actor calls are exactly that protocol, and the store
+        four methods this actor calls are all in that protocol, and the store
         actor and every backend satisfy it with identical signatures. (The
         attribute keeps the name ``_vs_proxy``: renaming it to ``_store`` is
         ~200 mechanical private sites and is routed to its own follow-up.)

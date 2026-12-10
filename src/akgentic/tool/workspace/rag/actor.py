@@ -100,7 +100,7 @@ from akgentic.tool.workspace.documents.models import (
     RagFile,
     RagStatus,
 )
-from akgentic.tool.workspace.documents.store import DocumentEntry
+from akgentic.tool.workspace.documents.store import DocumentEntry, DocumentSummary
 from akgentic.tool.workspace.models import WorkspaceConfig, content_sha
 from akgentic.tool.workspace.rag.params import DEFAULT_RAGIGNORE, RAGIGNORE_FILE
 from akgentic.tool.workspace.readers import _MIME_MAP, TEXT_EXTENSIONS, DocumentReader
@@ -303,20 +303,19 @@ class DocumentsMixin(_DocumentsBase):
         """Return *path*'s stored record, or a fresh empty one."""
         return self._cache().entry(path)
 
-    def _entries(self) -> list[DocumentEntry]:
-        """Every stored record for this tree, in no guaranteed order.
+    def _summaries(self) -> list[DocumentSummary]:
+        """A summary of every stored record for this tree, in no guaranteed order.
 
         **Two callers here** — :meth:`reap_abandoned_rows` and :meth:`_reconcile`,
-        whose questions are both about every row on the tree at once. The render
-        reads the same listing card-side, through the same cache: one file carries
-        both halves of a document, so one listing still serves every reader of
-        either half.
+        whose questions are both about every row on the tree at once. Both only
+        **select** from it: a summary decides no write, so each re-reads the
+        record it acts on inside that record's hold, where the write is held.
 
         Callers that need an order sort for themselves: a directory glob's order
         is the file system's, and leaning on it is how a render stops being stable
         across runs.
         """
-        return self._cache().entries()
+        return self._cache().summaries()
 
     @contextlib.contextmanager
     def _hold_record(self, path: str) -> Iterator[None]:
@@ -328,8 +327,8 @@ class DocumentsMixin(_DocumentsBase):
         with self._cache().hold(path):
             yield
 
-    def _next_pending(self, exclude: frozenset[str]) -> DocumentEntry | None:
-        """One record waiting to be claimed, or ``None`` — never a whole listing."""
+    def _next_pending(self, exclude: frozenset[str]) -> DocumentSummary | None:
+        """One record waiting to be claimed, summarised, or ``None`` — never a whole listing."""
         return self._cache().next_pending(exclude)
 
     def _release_worker_slot(self) -> None:
@@ -451,7 +450,7 @@ class DocumentsMixin(_DocumentsBase):
         backend that needs an actor is reached through a proxy over the team's
         ``#VectorStore``; a cluster backend is a client with no actor behind it.
         Which one arrived is the card's decision and is invisible here: the four
-        methods this actor calls are exactly that protocol, so nothing below this
+        methods this actor calls are all in that protocol, so nothing below this
         line can tell the two apart. (The attribute keeps the name ``_vs_proxy``:
         renaming it to ``_store`` is ~200 mechanical private sites, routed to its
         own follow-up.)
@@ -526,8 +525,8 @@ class DocumentsMixin(_DocumentsBase):
         ``configure_lock`` and ``configure_document_cache`` already have
         (ADR-051 Decision 8). Whether the object is a proxy over the team's
         ``#VectorStore`` or a cluster client is invisible here and must stay so:
-        the four methods this actor calls are the ``VectorStoreService`` protocol
-        and nothing below this line can tell the two apart.
+        the four methods this actor calls are all in the ``VectorStoreService``
+        protocol and nothing below this line can tell the two apart.
 
         A **lost announcement** is the degraded case, and it is the only one left:
         one WARNING naming the workspace, ``_vs_proxy`` at ``None``, and
@@ -679,13 +678,15 @@ class DocumentsMixin(_DocumentsBase):
         has to guess whether it moved anything.
 
         **One filtered read per spawn, not one full listing.** ``next_pending``
-        answers with the first waiting record it finds and reads no further, so a
-        pass that meets a waiting record early costs one record read on a tree of
-        a thousand. It is a short-circuit and not a bound: a pass offered nothing
-        still walks the directory. What it never does is build a thousand records
-        to pick one. The read is re-taken on every pass rather than snapshotted,
-        because every spawn writes a row and a snapshot would re-offer a path
-        already moved out of ``PENDING``.
+        answers with the first waiting record it finds and looks no further: one
+        ``stat`` per record up to the first waiting one, and a parse only for a
+        record that changed since this process last read it. It is a
+        short-circuit and not a bound: a pass offered nothing still stats the
+        whole directory. What it never does is build a thousand records to pick
+        one. It answers a summary, and the claim re-reads the row inside its hold.
+        The read is re-taken on every pass rather than snapshotted, because every
+        spawn writes a row and a snapshot would re-offer a path already moved out
+        of ``PENDING``.
 
         ``tried`` is **local to this pass and never instance state**: it holds the
         paths whose claim this process lost to another, so the loop moves on
@@ -977,9 +978,9 @@ class DocumentsMixin(_DocumentsBase):
             return 0
         kept = set(walk.supported)
         removed = 0
-        for entry in self._entries():
-            path = entry.path
-            if entry.row is None or path in kept or not _within(path, scope):
+        for summary in self._summaries():
+            path = summary.path
+            if summary.row is None or path in kept or not _within(path, scope):
                 continue
             if any(_within(path, directory) for directory in walk.unlisted):
                 continue
@@ -1483,11 +1484,20 @@ class DocumentsMixin(_DocumentsBase):
         still owed a removal, and the chunk set keeps the row's heading paths
         renderable until a worker replaces it.
 
-        **It keeps the full listing, unlike ``_drain``**, and legitimately: the
-        question it asks is about every row on the tree at once, so there is no
-        filtered read that would answer it. The snapshot render is the other such
-        reader, card-side. A remote ``DocumentStore`` would want a filtered form
-        of this too.
+        **It selects from summaries and re-queues on a row re-read inside the
+        hold.** The question is about every row on the tree at once, so it lists
+        — summaries, never records — and applies :func:`_abandoned` to each. A
+        candidate is then re-read inside its record's hold, the **same**
+        predicate re-applied to that row, and only then written. That closes the
+        window the listing used to leave: a row written back from a listing
+        overwrote one a worker in another process had settled since — an
+        ``EMBEDDED`` row back at ``PENDING``, with the old chunk set. The two
+        unheld row writes the ``DocumentStore`` docstring records are a different
+        window and are not touched here.
+
+        **It never runs inside another hold.** ``index_paths`` calls it first,
+        outside every hold, and so must any other caller: a second ``flock``
+        descriptor on a record this process already holds would block.
 
         Returns:
             Whether any row was re-queued.
@@ -1495,13 +1505,15 @@ class DocumentsMixin(_DocumentsBase):
         cutoff = datetime.now(UTC) - timedelta(seconds=EMBEDDING_STALE_AFTER_S)
         now = datetime.now(UTC)
         requeued = 0
-        for entry in self._entries():
-            row = entry.row
-            if row is None or row.status not in _CARRIED_BY_A_WORKER:
+        for summary in self._summaries():
+            listed = summary.row
+            if listed is None or not _abandoned(listed.status, listed.updated_at, cutoff):
                 continue
-            if row.updated_at >= cutoff:
-                continue
-            self._put_row(entry.path, _requeued(row, now))
+            with self._hold_record(summary.path):
+                row = self._entry(summary.path).row
+                if row is None or not _abandoned(row.status, row.updated_at, cutoff):
+                    continue
+                self._put_row(summary.path, _requeued(row, now))
             requeued += 1
         if requeued:
             logger.info(
@@ -1662,6 +1674,16 @@ one more fact than this set — the age bound. The per-process exemption that us
 to sit beside it is gone: it could only ever speak for workers in *this* process,
 which made it silently false for the case the records moved to disk to support.
 """
+
+
+def _abandoned(status: RagStatus, updated_at: datetime, cutoff: datetime) -> bool:
+    """Whether a row at *status*, last moved at *updated_at*, is one the reaper re-queues.
+
+    **Spelled once, over the two fields a row summary and a row both carry**, so
+    the reaper's selection from a listing and its re-check inside the hold cannot
+    drift apart.
+    """
+    return status in _CARRIED_BY_A_WORKER and updated_at < cutoff
 
 
 def _requeued(entry: RagFile, now: datetime) -> RagFile:

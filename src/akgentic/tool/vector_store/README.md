@@ -55,7 +55,7 @@ as the creation, so a stored card that names `weaviate` explicitly and is *then*
 not take its whole team down for a cluster nothing will ever open.
 
 The consumer actor then resolves an **engine**, not a proxy. The four methods it calls —
-`create_collection`, `add`, `remove`, `search` — are exactly `VectorStoreService`, which the store
+`create_collection`, `add`, `remove`, `search` — are all in `VectorStoreService`, which the store
 actor and every backend satisfy with identical signatures, so nothing below the branch can tell
 them apart:
 
