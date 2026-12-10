@@ -32,8 +32,7 @@ from __future__ import annotations
 
 import io
 import re as _re
-import shutil
-import subprocess
+import stat
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -84,6 +83,14 @@ _PILLOW_FMT: dict[str, str] = {
     ".bmp": "BMP",
 }
 _PILLOW_WARN_EMITTED: bool = False  # guards the one-time Pillow-absent warning
+
+# ``workspace_grep`` treats a file as binary when a NUL byte appears this early.
+_BINARY_SNIFF_BYTES = 8192
+# The final line ``workspace_grep`` adds when a further match exists past the cap.
+# No total: counting would mean reading the whole tree, which the early stop avoids.
+_GREP_TRUNCATED_NOTE = (
+    "[... truncated: showing first {n} matches; narrow pattern, path or include ...]"
+)
 
 
 def _pattern_escapes(pattern: str) -> bool:
@@ -190,96 +197,93 @@ def _paginate(raw: str, offset: int, limit: int) -> tuple[str, bool]:
     return numbered, start == 0 and end == total
 
 
+def _grep_candidates(backend: Filesystem, search_root: Path, include_glob: str) -> list[Path]:
+    """The files ``workspace_grep`` reads, in the order it reads them.
+
+    Every regular file under *search_root* matching *include_glob*, cheapest
+    check first, and **nothing is read here**:
+
+    1. A ``.git`` component anywhere in the workspace-relative path skips it —
+       a string test, no I/O. So ``path=".git"`` searches nothing.
+    2. :meth:`~akgentic.tool.workspace.workspace.Filesystem.contains` drops a
+       candidate that resolves outside the tree, so an escaping symlink never
+       reaches the read and never spends the match budget.
+    3. One ``stat`` — following symlinks, so an in-tree link is keyed by its
+       in-tree target — answers both "regular file" and the mtime. A candidate
+       that vanished since the walk raises ``OSError`` and is skipped.
+
+    ``Path.rglob`` does not descend into a symlinked directory, so a link to an
+    ancestor neither loops nor duplicates.
+
+    Returns:
+        The candidates, newest ``st_mtime`` first, ties broken by
+        workspace-relative POSIX path ascending.
+    """
+    keyed: list[tuple[float, str, Path]] = []
+    for candidate in search_root.rglob(include_glob or "*"):
+        rel = candidate.relative_to(backend.root)
+        if ".git" in rel.parts or not backend.contains(candidate):
+            continue
+        try:
+            st = candidate.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            keyed.append((-st.st_mtime, rel.as_posix(), candidate))
+    keyed.sort(key=lambda entry: (entry[0], entry[1]))
+    return [candidate for _, _, candidate in keyed]
+
+
 def _grep_python(
-    root: Path,
+    backend: Filesystem,
+    search_root: Path,
     pattern: str,
     include_glob: str,
     max_results: int,
     max_line_len: int,
-) -> list[tuple[Path, int, str]]:
-    """Search files using Python regex — no external dependencies required.
+) -> tuple[list[tuple[Path, int, str]], bool]:
+    """Search file contents with Python ``re`` — ``workspace_grep``'s only engine.
+
+    The pattern is compiled before any walk, so an invalid one is refused
+    without touching the tree. Files come from :func:`_grep_candidates`; one
+    whose read raises ``OSError`` is skipped, and so is one with a NUL byte in
+    its first :data:`_BINARY_SNIFF_BYTES` bytes. Text is decoded lossily
+    (``errors="replace"``), so a non-UTF-8 match line comes back rather than
+    raising. Lines are the spine's
+    (:func:`~akgentic.tool.workspace.lines.split_lines`), so a line number here
+    is the line ``workspace_read`` shows.
 
     Args:
-        root: Filesystem root to search within.
+        backend: The workspace; its root anchors the ``.git`` test and the order.
+        search_root: Resolved directory to search under.
         pattern: Python regex pattern.
         include_glob: Glob to restrict which files are searched (empty = all).
-        max_results: Maximum number of matching lines to return.
-        max_line_len: Truncate matching lines to this many characters.
+        max_results: Total number of matching lines to return, across all files.
+        max_line_len: Cut every returned line to this many characters.
 
     Returns:
-        List of (file_path, line_number, line_text) tuples.
+        ``(file_path, line_number, line_text)`` tuples, and whether a further
+        match exists past *max_results*. The search stops at that match.
+
+    Raises:
+        re.error: If *pattern* is not a valid regex.
     """
     compiled = _re.compile(pattern)
     results: list[tuple[Path, int, str]] = []
-    candidates = sorted(
-        root.rglob(include_glob or "*"),
-        key=lambda p: p.stat().st_mtime if p.is_file() else 0,
-        reverse=True,
-    )
-    for fpath in candidates:
-        if not fpath.is_file():
-            continue
+    for fpath in _grep_candidates(backend, search_root, include_glob):
         try:
-            text = fpath.read_text(encoding="utf-8", errors="replace")
+            data = fpath.read_bytes()
         except OSError:
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        if b"\x00" in data[:_BINARY_SNIFF_BYTES]:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        for lineno, line in enumerate(split_lines(text), start=1):
             if compiled.search(line):
-                results.append((fpath, lineno, line[:max_line_len]))
                 if len(results) >= max_results:
-                    return results
-    return results
-
-
-def _grep_rg(
-    root: Path,
-    pattern: str,
-    include_glob: str,
-    max_results: int,
-) -> list[tuple[Path, int, str]] | None:
-    """Try ripgrep; return None if rg is not on PATH or exits with error.
-
-    Args:
-        root: Filesystem root to search within.
-        pattern: Python regex pattern (ripgrep uses the same RE2 syntax).
-        include_glob: Glob to restrict which files are searched (empty = all).
-        max_results: Maximum number of matching lines to return.
-
-    Returns:
-        List of (file_path, line_number, line_text) tuples, or None if rg
-        is unavailable or encounters an error.
-    """
-    if shutil.which("rg") is None:
-        return None
-    cmd = [
-        "rg",
-        "--line-number",
-        "--no-heading",
-        "--hidden",
-        "--no-messages",
-        "--max-count",
-        str(max_results),
-    ]
-    if include_glob:
-        cmd += ["--glob", include_glob]
-    cmd += [pattern, str(root)]
-    try:
-        result = subprocess.run(cmd, capture_output=True, timeout=15)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if result.returncode not in (0, 1):
-        return None
-    matches: list[tuple[Path, int, str]] = []
-    # Decoded here, lossily, rather than with ``text=True``: a match line in a
-    # non-UTF-8 file must not raise. Same policy as the Python fallback above.
-    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split(":", 2)
-        if len(parts) == 3:
-            try:
-                matches.append((Path(parts[0]), int(parts[1]), parts[2]))
-            except ValueError:
-                continue
-    return matches
+                    return results, True
+                results.append((fpath, lineno, line[:max_line_len]))
+    return results, False
 
 
 def _extract_document(
@@ -463,33 +467,33 @@ def _render_grep(
 ) -> str:
     """Render the lines *pattern* hits — the one rendering ``workspace_grep`` and its command share.
 
+    One ``path:lineno: line`` per match, at most *max_results* of them, then
+    :data:`_GREP_TRUNCATED_NOTE` as a final line when a further match exists.
+
     Raises:
         RetriableError: If *pattern* is not a valid regex, or *path* or *include*
             escapes the workspace root.
     """
     try:
         search_root = backend.resolve_path(path) if path else backend.root
-        # ``include`` reaches ``Path.rglob`` and then ``read_text`` on every
-        # candidate, so an unvalidated one leaks file *contents* rather than
-        # names.  Checked here, above both engines, because ``rg`` refuses a
-        # ``..`` glob of its own accord and the Python fallback does not —
-        # containment that depended on which binary is installed would be no
-        # containment at all.
+        # ``include`` reaches ``Path.rglob`` and then a read of every candidate,
+        # so an unvalidated one leaks file *contents* rather than names. The
+        # shape check refuses an absolute or ``..`` include before any walk;
+        # ``backend.contains`` then filters each candidate the walk yields.
         if include and _pattern_escapes(include):
             raise PathEscapeError(f"Pattern '{include}' escapes workspace root")
 
-        raw_matches = _grep_rg(search_root, pattern, include, max_results)
-        if raw_matches is None:
-            raw_matches = _grep_python(search_root, pattern, include, max_results, max_line_len)
-        raw_matches = [match for match in raw_matches if backend.contains(match[0])]
-
-        if not raw_matches:
+        matches, truncated = _grep_python(
+            backend, search_root, pattern, include, max_results, max_line_len
+        )
+        if not matches and not truncated:
             return "No matches found."
 
         result_lines = [
-            f"{fpath.relative_to(backend.root)}:{lineno}: {line}"
-            for fpath, lineno, line in raw_matches
+            f"{fpath.relative_to(backend.root)}:{lineno}: {line}" for fpath, lineno, line in matches
         ]
+        if truncated:
+            result_lines.append(_GREP_TRUNCATED_NOTE.format(n=max_results))
         return "\n".join(result_lines)
     except PermissionError:
         raise RetriableError(_PERM_ERR_MSG)
@@ -945,6 +949,15 @@ class ReadFactories:
         def workspace_grep(pattern: str, path: str = "", include: str = "") -> str:
             """Search file contents using a regex pattern in the team workspace.
 
+            Searches every regular file under path that matches include,
+            skipping any .git directory and binary files (a NUL byte in the
+            first 8 KiB). .gitignore is not honoured. Newest-modified files come
+            first, ties by path; lines within a file are in file order. At most
+            a configured number of matching lines are returned in total, each
+            cut to a configured length. When results are cut, a final
+            "[... truncated: ...]" line says so: narrow the pattern, path or
+            include to see the rest.
+
             Args:
                 pattern: Regular expression pattern (Python re syntax).
                 path: Subdirectory to search within. Defaults to workspace root.
@@ -952,7 +965,7 @@ class ReadFactories:
                     (e.g. "*.py", "*.ts"). Empty = all files.
 
             Returns:
-                Formatted results grouped by file, or "No matches found."
+                One "path:lineno: line" per matching line, or "No matches found."
 
             Raises:
                 RetriableError: If pattern is not a valid regex, or the path or the

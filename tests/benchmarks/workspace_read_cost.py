@@ -348,7 +348,6 @@ class Environment(SerializableBaseModel):
     system: str
     python: str
     package_commit: str
-    ripgrep: bool
     markitdown: bool
     git: bool
 
@@ -365,7 +364,6 @@ class BenchmarkResult(SerializableBaseModel):
     seed: int
     buckets: list[str]
     document_leg: str
-    grep_engine: str
     arms: list[ArmSummary]
     rules: list[RuleResult]
     verdict: str
@@ -1632,7 +1630,6 @@ def describe_environment() -> Environment:
         system=platform.platform(),
         python=platform.python_version(),
         package_commit=_package_commit(),
-        ripgrep=shutil.which("rg") is not None,
         markitdown=_markitdown_available(),
         git=shutil.which("git") is not None,
     )
@@ -1684,7 +1681,6 @@ def run_benchmark(
         seed=spec.seed,
         buckets=[f"{name}:{size}" for name, size in spec.buckets],
         document_leg=_document_leg_note(spec),
-        grep_engine="ripgrep" if shutil.which("rg") else "pure-Python fallback",
         arms=[summaries[arm] for arm in arms],
         rules=rules,
         verdict=_verdict(rules),
@@ -1750,7 +1746,6 @@ def _render_header(result: BenchmarkResult) -> list[str]:
         f"  seed          {result.seed}",
         f"  buckets       {', '.join(result.buckets)}",
         f"  document leg  {result.document_leg}",
-        f"  grep engine   {result.grep_engine}",
         "",
     ]
 

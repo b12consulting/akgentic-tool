@@ -15,7 +15,7 @@ from akgentic.tool import WorkspaceTool
 | Channels used | `TOOL_CALL` (11 callables, 13 with `workspace_exec`), `COMMAND` (`expand_media_refs`) |
 | Optional extras | `[docs]` for binary reads, `[vision]` for image resizing |
 | Environment | `AKGENTIC_WORKSPACES_ROOT` (default `./workspaces`) · `AKGENTIC_WORKSPACE_SHARED_KINDS` (default unset, which permits **no** shared tree — see *Sharing a tree across principals*) · `AKGENTIC_LOCK_BACKEND` (default `file`) · `AKGENTIC_DOCUMENT_STORE` (default `yaml`). The last three are read on every bind, and a value they cannot use fails that bind |
-| External tools | `git` (optional — the journal, see below), `rg` (optional — accelerates `workspace_grep`) |
+| External tools | `git` (optional — the journal, see below) |
 
 ---
 
@@ -707,13 +707,27 @@ the most relevant files rather than an arbitrary alphabetical slice.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `expose` | `set[Channels]` | `{TOOL_CALL}` | |
-| `max_results` | `int` | `100` | Cap on reported matches; truncation is announced. |
-| `max_line_length` | `int` | `2000` | Longer matching lines are clipped, so one minified file cannot flood the context. |
+| `max_results` | `int` | `100` | Matching lines returned **in total**, across all files; truncation is announced. |
+| `max_line_length` | `int` | `2000` | Every returned line is cut to this many characters, so one minified file cannot flood the context. |
 
-`pattern` is Python `re` syntax; `include` restricts the file set by glob. `ripgrep` is used when
-`rg` is on PATH, with a pure-Python fallback otherwise — the output format is the same either way,
-and the fallback walks files newest-first so the `max_results` cut keeps recent matches. An
-invalid regex comes back as `RetriableError`.
+One engine, Python `re`, in-process — no external binary, so the same call answers the same on
+every image. The contract:
+
+1. **Syntax.** `pattern` is Python `re` syntax (lookaround works). An invalid regex comes back as
+   `RetriableError`.
+2. **Files.** Every regular file under `path` matching the `include` glob, except any file under a
+   `.git` directory at any depth (so `path=".git"` searches nothing) and binary files — a NUL byte
+   in the first 8 KiB. Hidden files are searched; `.gitignore` is **not** honoured.
+3. **Containment first.** A candidate resolving outside the tree (an escaping symlink) is dropped
+   before it is read, so it never spends the budget. A symlinked directory is not descended into.
+4. **Order.** Newest-modified file first, ties by workspace-relative path ascending; lines within a
+   file in file order. Line numbers are the ones `workspace_read` shows.
+5. **Caps.** At most `max_results` matching lines in total, each cut to `max_line_length`.
+6. **Truncation.** When a further match exists, a final line
+   `[... truncated: showing first N matches; narrow pattern, path or include ...]` says so. The
+   search stops at that match, so no total is counted.
+
+The output is one `path:lineno: line` per match, or `No matches found.`
 
 ### `ExpandMediaRefs` — `expand_media_refs(prompt) -> list[str | MediaContent]`
 
@@ -963,7 +977,7 @@ Seven properties, each of them load-bearing:
 | `workspace_read` | `(path, offset=1, limit=2000, force_document_regeneration=False)` | 1-indexed line numbers; binary formats via MarkItDown |
 | `workspace_list` | `(path="", depth=1)` | flat list or ASCII tree |
 | `workspace_glob` | `(pattern, path="")` | brace expansion; mtime-ordered |
-| `workspace_grep` | `(pattern, path="", include="")` | `rg` when available |
+| `workspace_grep` | `(pattern, path="", include="")` | Python `re`; newest first; capped, with a truncation note |
 | `workspace_view` | `(path) -> BinaryContent` | vision input |
 | `workspace_write` | `(path, content)` | gated; preserves the file's existing CRLF/LF ending |
 | `workspace_edit` | `(path, old_string, new_string, replace_all=False)` | gated; 7-strategy match cascade, exact-only on a changed file |

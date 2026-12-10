@@ -269,8 +269,8 @@ class TestGrep:
     def test_the_command_is_byte_equal_to_the_tool(
         self, wired_card: WorkspaceTool, workspace_tree: Path
     ) -> None:
-        # One matching file: ``rg`` searches files in parallel, so the order
-        # *across* files is the engine's and is not this spec's to pin.
+        # One matching file: the order *across* files (newest first, ties by
+        # path) is pinned in ``test_grep_contract.py``, not here.
         populate(workspace_tree, {"src/a.txt": "TODO one\nnope\nTODO two\n", "b.md": "done\n"})
         expected = tool_named(wired_card, "workspace_grep")("TODO")
         assert run(wired_card, "/workspace_grep TODO") == expected
@@ -285,7 +285,10 @@ class TestGrep:
         card = _bind(orchestrator_proxy, workspace_grep=WorkspaceGrep(max_results=1))
         expected = tool_named(card, "workspace_grep")("TODO")
         assert run(card, "/workspace_grep TODO") == expected
-        assert expected == "src/a.txt:1: TODO one"
+        assert expected == (
+            "src/a.txt:1: TODO one\n"
+            "[... truncated: showing first 1 matches; narrow pattern, path or include ...]"
+        )
 
     def test_a_single_quoted_backslash_survives_the_registrys_shlex(
         self, wired_card: WorkspaceTool, workspace_tree: Path
