@@ -436,7 +436,7 @@ class TestVectorStoreService:
     """Tests for VectorStoreService structural subtyping."""
 
     def test_structural_subtyping(self) -> None:
-        """A class implementing all 4 methods satisfies VectorStoreService."""
+        """A class implementing all 5 methods satisfies VectorStoreService."""
         from akgentic.tool.vector_store.vector import VectorEntry
 
         class _FakeStore:
@@ -454,11 +454,24 @@ class TestVectorStoreService:
             ) -> SearchResult:
                 return SearchResult(hits=[], status=CollectionStatus.READY)
 
+            def keyword_search(
+                self,
+                collection: str,
+                query: str,
+                top_k: int,
+                scope: str | None = None,
+                path_prefix: str | None = None,
+            ) -> SearchResult:
+                return SearchResult(hits=[], status=CollectionStatus.READY)
+
         store: VectorStoreService = _FakeStore()
         store.create_collection("test", VectorStoreParam())
         result = store.search("test", [0.1, 0.2], top_k=5)
         assert result.hits == []
         assert result.status == CollectionStatus.READY
+        keyword = store.keyword_search("test", "anything", top_k=5)
+        assert keyword.hits == []
+        assert keyword.status == CollectionStatus.READY
 
 
 # ---------------------------------------------------------------------------

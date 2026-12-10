@@ -1,9 +1,11 @@
 """Shared building blocks for hybrid (keyword + vector) search.
 
-The vector-store backends answer pure similarity queries: ``search`` takes a
-vector and nothing else. The lexical half of a hybrid search therefore runs in
-the calling actor, over its own authoritative state, and the two halves are
-combined here.
+For the knowledge-graph and planning actors, the lexical half of a hybrid search
+runs in the calling actor, over its own authoritative state, and only the vector
+half is asked of the store (``search`` takes a vector and nothing else). The two
+halves are combined here. The backends also answer ``keyword_search`` over the
+text they store (ADR-063 §1); the workspace search asks it for its lexical half
+and fuses the two legs with :func:`fuse` all the same.
 
 The pieces live here because both the knowledge-graph and the planning actor
 need them and had drifted apart:
@@ -21,7 +23,7 @@ would return, so moving a collection to Weaviate — or one day pushing the whol
 hybrid query down into the backend — does not reorder anybody's results.
 
 Keeping the rule here rather than in the backends is what makes in-memory and
-Weaviate agree today; the backends answer pure similarity queries only.
+Weaviate agree today: a backend answers each leg on its own, and never fuses.
 """
 
 from __future__ import annotations

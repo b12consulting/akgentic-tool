@@ -29,6 +29,14 @@ the ``weaviate`` branch because that is the one that resolves a client with no
 store actor behind it — the shape where ``search`` is a second round trip — and
 its factory is swapped through the registry's own seam.
 
+**Both legs are the store's** since story 69-1: the keyword leg is
+``SearchStore.keyword_search`` over the same real backend, so ``index(cache=False)``
+no longer turns it off and ``index(embedded=False)`` no longer makes a hit
+keyword-only. A spec that needs one leg alone says so with an explicit device —
+``store.keyword_returns_nothing`` for vector-only (the leg *answered, empty*) and
+``embedder.embed_error`` for keyword-only — and ``store.keyword_error`` is the
+leg *failing*, which is a different state to the search.
+
 **Where a spec calls a moved function directly, that is deliberate and says so**:
 the fusion module's own default for ``alpha`` is reachable from no production
 caller, because the closure always sends a float.
@@ -41,10 +49,11 @@ stay green while testing nothing. Every assertion below reads a field.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
@@ -54,6 +63,7 @@ from akgentic.tool.vector_store.backends.inmemory import InMemoryBackend
 from akgentic.tool.vector_store.hybrid import DEFAULT_ALPHA, OVERFETCH
 from akgentic.tool.vector_store.protocol import (
     PATH_PREFIX_REJECTED,
+    CollectionStatus,
     SearchResult,
     VectorStoreParam,
 )
@@ -101,11 +111,16 @@ from tests.workspace.conftest import (
     workspace_path_for,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
 _UNAVAILABLE = "Retrieval indexing is not available for this workspace."
 _NO_HITS = (
     "Nothing in the retrieval index matched that query. "
     "Use workspace_rag_list to see which files are indexed."
 )
+_SEARCH_LOGGER = "akgentic.tool.workspace.rag.search"
+"""The logger a failed leg warns on — read by name, so a spec counts only its own."""
 _REJECTED_PREFIX = PATH_PREFIX_REJECTED
 """Imported rather than copied: the closure returns the protocol's own constant."""
 
@@ -133,6 +148,9 @@ class SearchStore:
         self.backend.create_collection(RAG_COLLECTION, VectorStoreParam(backend="inmemory"))
         self.searches: list[tuple[str, int, str | None, str | None]] = []
         self.search_error: Exception | None = None
+        self.keyword_searches: list[tuple[str, int, str | None, str | None]] = []
+        self.keyword_error: Exception | None = None
+        self.keyword_returns_nothing = False
 
     def create_collection(self, name: str, config: VectorStoreParam) -> None:
         self.backend.create_collection(name, config)
@@ -162,6 +180,29 @@ class SearchStore:
             raise self.search_error
         return self.backend.search(
             collection, query_vector, top_k, scope=scope, path_prefix=path_prefix
+        )
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """The store's keyword leg, over the real backend — with its two devices.
+
+        ``keyword_error`` makes the leg **fail**; ``keyword_returns_nothing`` makes it
+        **answer, empty**. The search tells the two apart: it says the unavailable
+        sentence only when both legs failed.
+        """
+        self.keyword_searches.append((collection, top_k, scope, path_prefix))
+        if self.keyword_error is not None:
+            raise self.keyword_error
+        if self.keyword_returns_nothing:
+            return SearchResult(hits=[], status=CollectionStatus.READY)
+        return self.backend.keyword_search(
+            collection, query, top_k, scope=scope, path_prefix=path_prefix
         )
 
     def store_chunk(self, ref_id: str, scope: str, path: str, ordinal: int, text: str) -> None:
@@ -383,9 +424,8 @@ class SearchHarness:
                 path=path,
                 status=RagStatus.EMBEDDED,
                 indexed_sha=sha,
-                # Stamped, so every keyword spec below exercises the *matching*
-                # branch of the extractor guard rather than passing for ever
-                # through the ``None`` escape hatch a legacy row takes.
+                # Stamped as the indexing path stamps it. No search reads it any
+                # more: the keyword leg asks the store, not the cached body.
                 indexed_extractor_version=EXTRACTOR_VERSION,
                 chunks=chunks,
                 chunk_count=len(chunks),
@@ -636,6 +676,7 @@ class TestDegradation:
 
         assert (answer.note, answer.hits) == (_UNAVAILABLE, [])
         assert search.store.searches == []
+        assert search.store.keyword_searches == []
         assert search.embedder.embeds == []
 
     def test_a_degraded_tree_asked_with_a_wildcard_prefix_is_refused_for_the_prefix(
@@ -677,6 +718,77 @@ class TestDegradation:
         assert answer.note == _NO_HITS
         assert answer.note != _UNAVAILABLE
         assert "workspace_rag_list" in (answer.note or "")
+
+    def test_both_legs_failing_answers_the_unavailable_sentence(
+        self, search: SearchHarness
+    ) -> None:
+        """"Nothing matched" is not said when nothing was asked."""
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        search.embedder.embed_error = RuntimeError("the embedding provider is down")
+        search.store.keyword_error = RuntimeError("cluster unreachable")
+
+        answer = search.run("payment")
+
+        assert (answer.note, answer.hits) == (_UNAVAILABLE, [])
+
+    def test_a_failed_vector_leg_and_an_empty_keyword_leg_answer_no_hits(
+        self, search: SearchHarness
+    ) -> None:
+        """One leg answered — with nothing — so nothing matched, and that is said."""
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        search.embedder.embed_error = RuntimeError("the embedding provider is down")
+        search.store.keyword_returns_nothing = True
+
+        answer = search.run("payment")
+
+        assert (answer.note, answer.hits) == (_NO_HITS, [])
+
+    def test_a_failed_keyword_leg_and_an_empty_vector_leg_answer_no_hits(
+        self, search: SearchHarness
+    ) -> None:
+        """The mirror case: the vector leg answered over an empty collection."""
+        search.store.keyword_error = RuntimeError("cluster unreachable")
+
+        answer = search.run("payment")
+
+        assert search.store.searches, "the vector leg must have been asked and answered"
+        assert (answer.note, answer.hits) == (_NO_HITS, [])
+
+    def test_a_failed_keyword_leg_still_answers_from_the_vector_leg(
+        self, search: SearchHarness, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """One warning, no exception, and the vector half still answers."""
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        search.store.keyword_error = RuntimeError("cluster unreachable")
+
+        with caplog.at_level(logging.WARNING, logger=_SEARCH_LOGGER):
+            answer = search.run("payment")
+
+        assert answer.hits
+        assert {hit.match for hit in answer.hits} == {MatchKind.SEMANTIC}
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == _SEARCH_LOGGER and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+
+    def test_a_search_with_no_store_answers_the_unavailable_sentence(
+        self, search: SearchHarness
+    ) -> None:
+        """Driven on :func:`search_documents`: the card's own gate answers first.
+
+        With no store there is no leg to ask at all, so the search itself says the
+        unavailable sentence rather than claiming that nothing matched.
+        """
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        assert search.card is not None
+        cache = search.card._document_cache
+        assert cache is not None
+
+        answer = search_documents(cache, None, None, "payment", top_k=5, scope=WORKSPACE_PATH)
+
+        assert (answer.note, answer.hits) == (_UNAVAILABLE, [])
 
 
 class TestTheVectorLeg:
@@ -726,14 +838,15 @@ class TestTheVectorLeg:
     def test_the_score_threshold_drops_weak_vector_hits(self, search: SearchHarness) -> None:
         """Applied to the raw cosine, before normalisation, so it stays absolute.
 
-        The body is not cached, so the keyword leg contributes nothing and what
-        the threshold drops is the whole of the answer.
+        The store's keyword leg is told to answer nothing, so what the threshold
+        drops is the whole of the answer.
 
         The threshold is **card configuration** rather than a call argument — it
         always was, and the closure spent it on the actor before this story and
         spends it on its own leg after — so the two cases are two cards.
         """
-        search.index("holiday.md", "Holiday policy\n", [(0, 15, ["Holiday"])], cache=False)
+        search.index("holiday.md", "Holiday policy\n", [(0, 15, ["Holiday"])])
+        search.store.keyword_returns_nothing = True
 
         kept = search.run_with("holiday", score_threshold=0.0)
         dropped = search.run_with("holiday", score_threshold=1.5)
@@ -743,7 +856,7 @@ class TestTheVectorLeg:
 
 
 class TestTheKeywordLeg:
-    """Over the bodies the actor holds — and never over one it does not."""
+    """Asked of the store, with the search's own predicates — never of the records."""
 
     def test_it_matches_case_insensitively(self, search: SearchHarness) -> None:
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
@@ -751,77 +864,76 @@ class TestTheKeywordLeg:
 
         assert paths(search.run("PAYMENT")) == ["invoice.md"]
 
-    def test_an_evicted_body_contributes_nothing_and_is_never_sliced(
+    def test_the_keyword_leg_is_asked_of_the_store_with_the_search_predicates(
         self, search: SearchHarness
     ) -> None:
-        """ADR-045 §3/§4: the offsets of an evicted file are provenance.
+        """Scope and prefix go to the store, as they go to the vector leg.
 
-        The file stays indexed and its vector hits still render — what it loses is
-        the lexical leg, which is a degradation and never an error. Slicing a
-        ``None`` body would be a ``TypeError`` on the gate's own thread.
+        The request is over-fetched like the vector leg's: fusion reorders, and a
+        cut taken on a backend's arbitrary order would drop the keyword half of a
+        chunk the vector leg also found.
+        """
+        search.index("reports/invoice.md", _INVOICE, [_FIRST])
+
+        search.run("payment", top_k=5, path_prefix="reports/")
+
+        assert search.store.keyword_searches == [
+            (RAG_COLLECTION, 5 * OVERFETCH, WORKSPACE_PATH, "reports/")
+        ]
+
+    def test_an_exact_term_in_a_document_whose_body_was_evicted_is_a_keyword_hit(
+        self, search: SearchHarness
+    ) -> None:
+        """The behaviour change, and why three staleness specs went with it.
+
+        The keyword leg used to slice the **cached extraction body** with the
+        row's offsets. An evicted body therefore contributed nothing, and a body
+        whose digest or extractor version no longer matched the row was skipped,
+        because old offsets over a new body quote text that belongs to neither.
+        A row written before the extractor field existed was let through.
+
+        The leg asks the store now, and the store holds each chunk's own text as
+        it was embedded. There is no body to slice, no offset to apply and nothing
+        to go stale, so the digest, extractor-bump and predates-the-field rules
+        have no subject. They were deleted with the code that applied them, not
+        inverted. What an agent gains is whole-corpus recall: an exact term in a
+        document whose body was evicted is a keyword hit.
         """
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False)
         search.embedder.embed_error = RuntimeError("vector leg off")
 
         answer = search.run("payment")  # must not raise
 
-        assert (answer.hits, answer.note) == ([], _NO_HITS)
+        assert paths(answer) == ["invoice.md"]
+        assert [hit.match for hit in answer.hits] == [MatchKind.KEYWORD]
 
-    def test_an_evicted_body_still_answers_through_the_vector_leg(
-        self, search: SearchHarness
-    ) -> None:
-        """This is what keeps ``max_documents`` a bound on state, not on the corpus."""
+    def test_an_evicted_body_still_answers_through_both_legs(self, search: SearchHarness) -> None:
+        """This is what keeps ``max_documents`` a bound on state, not on the corpus.
+
+        It asserted ``SEMANTIC`` while the keyword leg read the cached body, which
+        the eviction had taken. Both legs read the store now, so the chunk carrying
+        the term is found by both and is ``HYBRID``.
+        """
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False)
 
         answer = search.run("payment")
 
         assert set(paths(answer)) == {"invoice.md"}
-        assert {hit.match for hit in answer.hits} == {MatchKind.SEMANTIC}
-        assert any("Payment terms are net thirty." in hit.text for hit in answer.hits)
+        [payment] = [hit for hit in answer.hits if hit.ordinal == 0]
+        assert payment.match is MatchKind.HYBRID
+        assert "Payment terms are net thirty." in payment.text
 
-    def test_a_body_whose_digest_no_longer_matches_the_row_is_skipped(
+    def test_an_extractor_bump_changes_nothing_a_search_returns(
         self, search: SearchHarness
     ) -> None:
-        """The two maps have different lifetimes; mismatched offsets belong to neither."""
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
-        stale = stored_docs(search.actor)["invoice.md"]
-        seed_extract(
-            search.actor, "invoice.md", stale.model_copy(update={"source_sha": "a-different-digest"})
-        )
-        search.embedder.embed_error = RuntimeError("vector leg off")
+        """Both legs read the store's copy of each chunk, which no bump touches.
 
-        assert search.run("payment").note == _NO_HITS
-
-    def test_a_body_cut_by_another_extractor_is_skipped(self, search: SearchHarness) -> None:
-        """The second half of an extraction's identity, and the reason for the clause.
-
-        An ``EXTRACTOR_VERSION`` bump leaves the source bytes alone, so
-        ``indexed_sha`` still matches — and every cached body becomes a miss and
-        is re-extracted. Without this guard the leg slices a **new** extraction
-        with **old** offsets, which quotes text that belongs to neither.
-
-        The same shape as the digest spec above, for the other half of the pair.
+        It was ``test_the_vector_leg_is_unaffected_by_an_extractor_bump``, the
+        other half of a keyword leg that lost a bumped file. Nothing loses it now,
+        so the whole answer is compared before and after.
         """
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
-        current = stored_docs(search.actor)["invoice.md"]
-        seed_extract(
-            search.actor,
-            "invoice.md",
-            current.model_copy(update={"extractor_version": EXTRACTOR_VERSION + 1}),
-        )
-        search.embedder.embed_error = RuntimeError("vector leg off")
-
-        assert search.run("payment").note == _NO_HITS
-
-    def test_the_vector_leg_is_unaffected_by_an_extractor_bump(
-        self, search: SearchHarness
-    ) -> None:
-        """"Degrades to vector-only" — without this, the spec above only proves a loss.
-
-        The store holds its own copy of each chunk's text, which no offset of the
-        row's is used to produce. The file keeps rendering from it.
-        """
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        before = search.run("payment")
         current = stored_docs(search.actor)["invoice.md"]
         seed_extract(
             search.actor,
@@ -829,18 +941,17 @@ class TestTheKeywordLeg:
             current.model_copy(update={"extractor_version": EXTRACTOR_VERSION + 1}),
         )
 
-        answer = search.run("payment")
+        after = search.run("payment")
 
-        assert set(paths(answer)) == {"invoice.md"}
-        assert {hit.match for hit in answer.hits} == {MatchKind.SEMANTIC}
-        assert any("Payment terms are net thirty." in hit.text for hit in answer.hits)
+        assert after == before
+        assert MatchKind.HYBRID in {hit.match for hit in after.hits}
 
     def test_an_extractor_bump_does_not_mark_the_row_stale(self, search: SearchHarness) -> None:
         """A bump is not a mutation of the tree, so no path may write a status off it.
 
         ``mark_paths_stale`` fires on writes; the row here was never written to.
-        It stays ``EMBEDDED`` with its chunks intact and simply loses its lexical
-        leg, which is the degradation ADR-045 §4 already promises.
+        It stays ``EMBEDDED`` with its chunks intact, and the search still answers
+        its keyword hit from the store.
         """
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
         current = stored_docs(search.actor)["invoice.md"]
@@ -851,34 +962,20 @@ class TestTheKeywordLeg:
         )
         search.embedder.embed_error = RuntimeError("vector leg off")
 
-        assert search.run("payment").note == _NO_HITS
+        assert [hit.match for hit in search.run("payment").hits] == [MatchKind.KEYWORD]
 
         row = stored_rows(search.actor)["invoice.md"]
         assert row.status is RagStatus.EMBEDDED
         assert row.chunk_count == 2
 
-    def test_a_row_that_predates_the_field_still_matches(self, search: SearchHarness) -> None:
-        """``None`` is "written before this field", not "unknown, refuse".
-
-        A required field — or a ``None`` treated as a mismatch — would drop the
-        keyword leg for every row already on disk, which is a silent de-index of
-        every tree in the field on the day this ships.
-        """
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
-        legacy = stored_rows(search.actor)["invoice.md"]
-        seed_row(
-            search.actor,
-            "invoice.md",
-            legacy.model_copy(update={"indexed_extractor_version": None}),
-        )
-        search.embedder.embed_error = RuntimeError("vector leg off")
-
-        assert paths(search.run("payment")) == ["invoice.md"]
-
     def test_a_cached_path_absent_from_the_index_is_skipped_rather_than_raising(
         self, search: SearchHarness
     ) -> None:
-        """The cache and the index have different caps as well as different lifetimes."""
+        """A cached body the store holds no chunk of is not a hit.
+
+        The cache and the index have different caps as well as different
+        lifetimes; the keyword leg asks the store, which has no such chunk.
+        """
         seed_extract(search.actor, "orphan.md", DocumentExtract(
             path="orphan.md",
             source_sha="sha",
@@ -894,7 +991,7 @@ class TestTheKeywordLeg:
     def test_only_the_chunk_whose_own_slice_carries_the_term_is_hit(
         self, search: SearchHarness
     ) -> None:
-        """The offsets are what map a body match onto a chunk id."""
+        """Each chunk is matched on its own stored text, not on the whole file."""
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
         search.embedder.embed_error = RuntimeError("vector leg off")
 
@@ -912,12 +1009,18 @@ class TestTheKeywordLeg:
 
         assert paths(answer) == ["reports/invoice.md"]
 
-    def test_an_empty_query_hits_nothing_on_the_keyword_leg(self, search: SearchHarness) -> None:
-        """A blank query must not match every chunk in the workspace."""
+    def test_a_blank_query_never_reaches_the_store(self, search: SearchHarness) -> None:
+        """A blank query must not match every chunk in the workspace.
+
+        It is an answered, empty keyword leg rather than a failed one, so with the
+        vector leg off the answer is "nothing matched" — and the store is never
+        asked. It absorbs ``test_an_empty_query_hits_nothing_on_the_keyword_leg``.
+        """
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
         search.embedder.embed_error = RuntimeError("vector leg off")
 
         assert search.run("   ").note == _NO_HITS
+        assert search.store.keyword_searches == []
 
 
 class TestTheHit:
@@ -931,7 +1034,8 @@ class TestTheHit:
         assert (hit.path, hit.heading_path) == ("invoice.md", ["Invoice", "Payment terms"])
 
     def test_a_keyword_only_hit_says_which_leg_found_it(self, search: SearchHarness) -> None:
-        search.index("invoice.md", _INVOICE, [_FIRST], embedded=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        search.embedder.embed_error = RuntimeError("vector leg off")
 
         [hit] = search.run("payment").hits
 
@@ -945,7 +1049,8 @@ class TestTheHit:
         and an agent comparing it against another hit's cosine would read it as
         the worst possible match instead of as an absence.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], embedded=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        search.embedder.embed_error = RuntimeError("vector leg off")
 
         [hit] = search.run("payment").hits
 
@@ -964,7 +1069,8 @@ class TestTheHit:
         agrees with anything between ``0.705`` and ``0.715``. The field carries
         the cosine itself.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        search.store.keyword_returns_nothing = True
 
         [hit] = search.run("payment").hits
 
@@ -995,6 +1101,24 @@ class TestTheHit:
         assert "net thirty" in hit.text
         assert "REPLACED" not in hit.text
 
+    def test_a_keyword_only_hit_takes_its_text_from_the_store(
+        self, search: SearchHarness
+    ) -> None:
+        """The leg that used to slice the cache quotes the store's copy now."""
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        held = stored_docs(search.actor)["invoice.md"]
+        seed_extract(
+            search.actor,
+            "invoice.md",
+            held.model_copy(update={"markdown": _INVOICE.replace("net thirty", "REPLACED")}),
+        )
+        search.embedder.embed_error = RuntimeError("vector leg off")
+
+        [hit] = search.run("payment", top_k=1).hits
+
+        assert hit.match is MatchKind.KEYWORD
+        assert hit.text == _INVOICE[_FIRST[0] : _FIRST[1]]
+
     def test_the_text_is_carried_as_the_leg_supplied_it_and_is_not_stripped(
         self, search: SearchHarness
     ) -> None:
@@ -1004,7 +1128,8 @@ class TestTheHit:
         and a caller that wants the passage's own leading and trailing whitespace
         — to line it up against the file it came from — now gets it.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        search.store.keyword_returns_nothing = True
 
         [hit] = search.run("payment").hits
 
@@ -1025,7 +1150,8 @@ class TestTheHit:
         vector store itself reported. It is the one coordinate still known, and
         discarding it would leave the caller with nothing at all.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
+        search.store.keyword_returns_nothing = True
         drop_row(search.actor, "invoice.md")
 
         [hit] = search.run("payment").hits
@@ -1117,9 +1243,7 @@ class TestTheCoordinates:
         ``TestTheLineRange``; what 58-3 owes is that what the record holds is what
         the hit carries, and a hand-chosen pair proves that and nothing else.
         """
-        search.index(
-            "invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False, lines=[(1, 3), (5, 5)]
-        )
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], lines=[(1, 3), (5, 5)])
 
         answer = search.run("payment refund", top_k=2)
 
@@ -1128,14 +1252,17 @@ class TestTheCoordinates:
             (0, 1, 3),
         ]
 
-    def test_a_keyword_only_hit_carries_the_range_too(self, search: SearchHarness) -> None:
-        """The leg that never reaches the row still answers the coordinates.
+    def test_a_keyword_only_hit_carries_the_range_its_record_holds(
+        self, search: SearchHarness
+    ) -> None:
+        """A keyword hit is located through its record exactly as a vector hit is.
 
-        ``_KeywordMatch`` holds the chunk itself, so the range rides along with no
-        lookup at all — and a keyword-only hit is the degraded mode this whole
-        design turns on.
+        The store reports the hit's path and ordinal, and ``_locate_chunk`` reads
+        the row for the range. A keyword-only hit is the degraded mode this whole
+        design turns on, so it must not come back with null coordinates.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], embedded=False, lines=[(1, 3)])
+        search.index("invoice.md", _INVOICE, [_FIRST], lines=[(1, 3)])
+        search.embedder.embed_error = RuntimeError("vector leg off")
 
         [hit] = search.run("payment").hits
 
@@ -1143,7 +1270,7 @@ class TestTheCoordinates:
 
     def test_a_hit_says_which_chunk_of_how_many_it_is(self, search: SearchHarness) -> None:
         """``chunk_count`` is the row's, so "chunk 2 of 3" is answerable."""
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
 
         [hit] = search.run("refund", top_k=1).hits
 
@@ -1158,7 +1285,7 @@ class TestTheCoordinates:
         written before 58-2 carries ``start_line=None`` / ``end_line=None``, and
         every other field of the hit is populated as usual.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST])
 
         [hit] = search.run("payment").hits
 
@@ -1217,7 +1344,7 @@ class TestTheCoordinates:
         """
         from akgentic.tool.vector_store import hybrid  # noqa: PLC0415 — patched per spec
 
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
         real = hybrid.fuse
 
         def phantom(
@@ -1232,25 +1359,28 @@ class TestTheCoordinates:
         assert len(answer.hits) == 2
         assert set(paths(answer)) == {"invoice.md"}
 
-    def test_the_coordinates_cost_one_record_read_per_vector_hit(
-        self, search: SearchHarness, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("vector_leg", ["on", "off"])
+    def test_the_coordinates_cost_one_record_read_per_hit(
+        self, search: SearchHarness, monkeypatch: pytest.MonkeyPatch, vector_leg: str
     ) -> None:
         """``cache.entry(path)`` is a YAML file opened and parsed, once per hit.
 
         ``DocumentCache.entry`` → ``DocumentStore.get_document`` → ``_read`` of a
         file. ``chunk_count`` is a field of the same row the chunk comes from, so
         resolving it through a **second** ``entry()`` call would double a search's
-        disk reads for one integer. The bodies are evicted here so the keyword leg
-        contributes nothing and every hit takes the lookup path.
+        disk reads for one integer. Every hit takes the lookup path whatever leg
+        found it, so the count holds with the vector leg on and with it off.
         """
-        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND], cache=False)
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        if vector_leg == "off":
+            search.embedder.embed_error = RuntimeError("vector leg off")
         assert search.card is not None
         cache = search.card._document_cache
         assert cache is not None
         reads: list[str] = []
         original = cache.entry
 
-        def counting(path: str) -> Any:
+        def counting(path: str) -> DocumentEntry:
             reads.append(path)
             return original(path)
 
@@ -1260,6 +1390,58 @@ class TestTheCoordinates:
 
         assert len(answer.hits) == 2
         assert reads == ["invoice.md", "invoice.md"]
+
+
+class TestTheReadBudget:
+    """A search lists no records, and reads one per hit it returns."""
+
+    @pytest.mark.parametrize("vector_leg", ["on", "off"])
+    def test_a_search_lists_no_records_and_reads_at_most_top_k(
+        self, search: SearchHarness, monkeypatch: pytest.MonkeyPatch, vector_leg: str
+    ) -> None:
+        """The cost a search pays no longer grows with the tree.
+
+        Twenty files carry the term, so a search that listed or read the tree
+        would show it here. Listing is spied on twice: at the store's class, which
+        any listing reaches, and on the card's cache, whose ``entries()`` is the
+        only listing call a search could make.
+        """
+        for number in range(20):
+            search.index(f"doc-{number:02d}.md", _INVOICE, [_FIRST, _SECOND])
+        if vector_leg == "off":
+            search.embedder.embed_error = RuntimeError("vector leg off")
+        assert search.card is not None
+        cache = search.card._document_cache
+        assert cache is not None
+        listings: list[str] = []
+        entries_calls: list[None] = []
+        reads: list[str] = []
+        list_documents = YamlDocumentStore.list_documents
+        entries = cache.entries
+        entry = cache.entry
+
+        def counting_listing(store: YamlDocumentStore, tree_key: str) -> list[DocumentEntry]:
+            listings.append(tree_key)
+            return list_documents(store, tree_key)
+
+        def counting_entries() -> list[DocumentEntry]:
+            entries_calls.append(None)
+            return entries()
+
+        def counting_entry(path: str) -> DocumentEntry:
+            reads.append(path)
+            return entry(path)
+
+        monkeypatch.setattr(YamlDocumentStore, "list_documents", counting_listing)
+        monkeypatch.setattr(cache, "entries", counting_entries)
+        monkeypatch.setattr(cache, "entry", counting_entry)
+
+        answer = search.run("payment", top_k=3)
+
+        assert answer.hits
+        assert (listings, entries_calls) == ([], [])
+        assert len(reads) <= 3
+        assert len(reads) == len(answer.hits)
 
 
 class TestTheResultIsAModelAndNotAString:
@@ -1583,27 +1765,107 @@ class TestTheFusionKnobs:
         """The literal in ``rag/params.py`` is written out to avoid an import edge."""
         assert WorkspaceRagSearch().alpha == DEFAULT_ALPHA
 
-    def test_alpha_none_takes_the_module_default(self, search: SearchHarness) -> None:
+    def test_alpha_none_takes_the_module_default(
+        self, search: SearchHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Driven on :func:`search_documents`, because that branch is only reachable there.
 
         ``alpha`` is card configuration and the closure always sends a float, so
         ``None`` reaches the search from no production caller at all — it is the
         default of the moved function's own signature, and this is the spec that
         says that default agrees with the fusion module's.
+
+        Both legs are given the store to ask. With no store the search answers the
+        unavailable sentence before any fusion runs, and the two answers would
+        agree for a reason that has nothing to do with ``alpha``. The spy reads
+        the weight the fusion actually received.
         """
+        from akgentic.tool.vector_store import hybrid  # noqa: PLC0415 — patched per spec
+
         search.index("invoice.md", _INVOICE, [_FIRST])
         assert search.card is not None
         cache = search.card._document_cache
-        assert cache is not None
+        resolved = search.card._resolved_store
+        assert cache is not None and resolved is not None
+        alphas: list[float] = []
+        real = hybrid.fuse
+
+        def recording(
+            keyword_keys: Iterable[str], vector_scores: Mapping[str, float], *, alpha: float
+        ) -> dict[str, float]:
+            alphas.append(alpha)
+            return real(keyword_keys, vector_scores, alpha=alpha)
+
+        monkeypatch.setattr(hybrid, "fuse", recording)
 
         defaulted = search_documents(
-            cache, None, None, "payment", top_k=5, scope=WORKSPACE_PATH, alpha=None
+            cache, search.store, resolved, "payment", top_k=5, scope=WORKSPACE_PATH, alpha=None
         )
         explicit = search_documents(
-            cache, None, None, "payment", top_k=5, scope=WORKSPACE_PATH, alpha=DEFAULT_ALPHA
+            cache,
+            search.store,
+            resolved,
+            "payment",
+            top_k=5,
+            scope=WORKSPACE_PATH,
+            alpha=DEFAULT_ALPHA,
         )
 
+        assert defaulted.hits
         assert defaulted == explicit
+        assert alphas == [DEFAULT_ALPHA, DEFAULT_ALPHA]
+
+    def test_the_keyword_leg_reaches_the_fusion_as_keys_only(
+        self, search: SearchHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A backend's lexical score never enters the ranking: the leg is an indicator.
+
+        Weaviate's ``keyword_search`` answers BM25 scores and the other three
+        backends answer ``1.0``. Ranking stays one rule across all four only because
+        the search hands ``fuse`` the keyword leg's **keys** and nothing else. The
+        keyword hits here carry a score no cosine can take, and the spy reads what
+        the fusion received: every keyword key, and vector scores that are the
+        vector leg's alone.
+        """
+        from akgentic.tool.vector_store import hybrid  # noqa: PLC0415 — patched per spec
+
+        bm25 = 7.5
+        search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
+        lexical = search.store.keyword_search
+        keyword_ids: list[str] = []
+
+        def scored(
+            collection: str,
+            query: str,
+            top_k: int,
+            scope: str | None = None,
+            path_prefix: str | None = None,
+        ) -> SearchResult:
+            result = lexical(collection, query, top_k, scope=scope, path_prefix=path_prefix)
+            keyword_ids.extend(hit.ref_id for hit in result.hits)
+            hits = [hit.model_copy(update={"score": bm25}) for hit in result.hits]
+            return result.model_copy(update={"hits": hits})
+
+        received: list[tuple[list[str], dict[str, float]]] = []
+        real = hybrid.fuse
+
+        def recording(
+            keyword_keys: Iterable[str], vector_scores: Mapping[str, float], *, alpha: float
+        ) -> dict[str, float]:
+            keys = list(keyword_keys)
+            received.append((keys, dict(vector_scores)))
+            return real(keys, vector_scores, alpha=alpha)
+
+        monkeypatch.setattr(search.store, "keyword_search", scored)
+        monkeypatch.setattr(hybrid, "fuse", recording)
+
+        search.run("payment")
+
+        [(keyword_keys, vector_scores)] = received
+        assert keyword_ids, "the keyword leg must have answered for this to pin anything"
+        assert set(keyword_keys) == set(keyword_ids)
+        assert vector_scores, "the vector leg must have answered too"
+        assert bm25 not in vector_scores.values()
 
     def test_pure_keyword_fusion_still_returns_the_keyword_hit(self, search: SearchHarness) -> None:
         """``alpha=0.0`` is pure keyword, and a vector-only hit then scores zero."""
@@ -1661,7 +1923,7 @@ class TestTheDocumentStoreContract:
     def test_a_search_reads_both_halves_through_a_second_store_object(
         self, search: SearchHarness
     ) -> None:
-        """The keyword leg joins the two halves, so both must have reached disk."""
+        """Both halves are written to the one record a hit is located through."""
         search.index("invoice.md", _INVOICE, [_FIRST, _SECOND])
         entry = YamlDocumentStore().get_document(WORKSPACE_PATH, "invoice.md")
         assert entry is not None

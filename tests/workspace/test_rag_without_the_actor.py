@@ -2,9 +2,9 @@
 
 The claim ADR-053 Decision 6 makes, applied to retrieval's read side: what needs
 a mailbox is a run whose report must land somewhere and the ``#index-`` /
-``#embed-`` children a Pydantic card cannot parent. A search reads the document
-records; a listing renders them. Neither needs one, and after story 57-1 neither
-has one.
+``#embed-`` children a Pydantic card cannot parent. A search asks the vector store
+and locates its hits in the document records; a listing renders the records.
+Neither needs one, and after story 57-1 neither has one.
 
 **Why the raising stand-in is the row that matters.** The other two rows here —
 a card whose ``_workspace_proxy`` is ``None``, and a list-only card — assert the
@@ -17,7 +17,8 @@ be.
 
 Nothing here starts a thread, and nothing here reaches a network: the vector leg
 is degraded by replacing ``build_embedding_service`` at its source module, so the
-searches below answer from the keyword leg over records seeded on disk.
+searches below answer from the keyword leg — the store's, since story 69-1 — over a
+chunk seeded into the store the card resolved, located in a record seeded on disk.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ from tests.workspace.conftest import (
     WORKSPACE_PATH,
     FakeActorToolObserver,
     FakeOrchestratorProxy,
+    seed_store_chunk,
     tool_named,
 )
 
@@ -78,6 +80,12 @@ class _RaisingProxy:
 
     def __getattr__(self, name: str) -> Any:
         raise _ActorTouched(f"the card reached the actor for {name!r} — it must not")
+
+
+def _seed_store(card: WorkspaceTool, path: str = "invoice.md") -> None:
+    """Put the chunk :func:`_seed` records into the store *card* resolved."""
+    sha = content_sha(_BODY.encode("utf-8"))
+    seed_store_chunk(card, path, _BODY, chunk_id(WORKSPACE_PATH, path, sha, 0))
 
 
 def _seed(path: str = "invoice.md") -> None:
@@ -208,6 +216,7 @@ class TestTheSearchRunsWithNoActor:
         _seed()
         card = _bind(orchestrator_proxy, workspace_rag_search=True)
         assert card._retrieval_bound(), "this bind resolved nothing — the gate would answer first"
+        _seed_store(card)
         card._workspace_proxy = _RaisingProxy()
 
         answer = tool_named(card, "workspace_rag_search")("payment")
@@ -220,11 +229,13 @@ class TestTheSearchRunsWithNoActor:
     ) -> None:
         """A bound card whose actor was never created, or died — it searches anyway.
 
-        That is the point of story 57-1 rather than a side effect: the records are
-        on disk, and reading them was never the actor's to own.
+        That is the point of story 57-1 rather than a side effect: the chunks are
+        in the store and the records on disk, and reading neither was ever the
+        actor's to own.
         """
         _seed()
         card = _bind(orchestrator_proxy, workspace_rag_search=True)
+        _seed_store(card)
         card._workspace_proxy = None
 
         answer = tool_named(card, "workspace_rag_search")("payment")

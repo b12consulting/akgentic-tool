@@ -51,6 +51,7 @@ from pykka import ActorDeadError
 from akgentic.tool import sandbox
 from akgentic.tool.core import ToolState
 from akgentic.tool.sandbox.backend import ExecResult, validate_command
+from akgentic.tool.vector_store.vector import VectorEntry
 from akgentic.tool.workspace.actor import (
     WORKSPACE_ACTOR_ROLE,
     WorkspaceActor,
@@ -60,6 +61,7 @@ from akgentic.tool.workspace.documents.cache import DocumentCache
 from akgentic.tool.workspace.documents.models import (
     DEFAULT_MAX_DOCUMENT_CHARS,
     DEFAULT_MAX_DOCUMENTS,
+    RAG_COLLECTION,
     DocumentExtract,
     RagFile,
 )
@@ -1297,6 +1299,38 @@ def factory_for(backend: str, factory: BackendFactory) -> Iterator[list[BackendC
         yield contexts
     finally:
         registry.register_backend(original, replace=True)
+
+
+def seed_store_chunk(
+    card: WorkspaceTool, path: str, text: str, ref_id: str, ordinal: int = 0
+) -> None:
+    """Put one chunk in the store *card* resolved, as the indexing path would.
+
+    A search's keyword leg asks the vector store, not the records on disk (story
+    69-1), so a spec that seeds a record for a search to find seeds the chunk here
+    too. The collection is created first — ``create_collection`` creates or
+    reconfigures — so the seed does not depend on what the bind happened to create:
+    a keyword search on a collection that was never created *fails*, and with the
+    vector leg degraded too that is the unavailable sentence, not a hit.
+    """
+    store = card._vector_store
+    resolved = card._resolved_store
+    assert store is not None and resolved is not None, "the card resolved no store"
+    store.create_collection(RAG_COLLECTION, resolved)
+    store.add(
+        RAG_COLLECTION,
+        [
+            VectorEntry(
+                ref_type="workspace_chunk",
+                ref_id=ref_id,
+                text=text,
+                vector=[1.0] * resolved.dimension,
+                scope=card._workspace_path,
+                path=path,
+                ordinal=ordinal,
+            )
+        ],
+    )
 
 
 ##

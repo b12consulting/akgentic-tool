@@ -1265,13 +1265,12 @@ def _drive_every_write_site_degraded(harness: RagHarness, tree: Path) -> None:
     assert actor.reap_abandoned_rows() is False
     # The read path over the same degraded cache: it must answer, not raise, and
     # write nothing. Card-side since story 57-1, so it is driven the way the
-    # search closure drives it rather than through the actor.
+    # search closure drives it rather than through the actor. With no vector store
+    # neither leg can be asked — both are the store's since story 69-1 — so the
+    # answer is the unavailable sentence rather than "nothing matched".
     assert search_documents(
         degraded, None, None, "body", top_k=5, scope=WORKSPACE_PATH
     ) == RagSearchResult(
         hits=[],
-        note=(
-            "Nothing in the retrieval index matched that query. "
-            "Use workspace_rag_list to see which files are indexed."
-        ),
+        note="Retrieval indexing is not available for this workspace.",
     )

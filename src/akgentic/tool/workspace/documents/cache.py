@@ -146,9 +146,8 @@ class DocumentCache:
     def entries(self) -> list[DocumentEntry]:
         """Every stored record for this tree, in no guaranteed order.
 
-        **One listing serves all its callers** — the drain, the render, the
-        keyword leg and the eviction pass — because one file carries both halves
-        of a document.
+        **One listing serves all its callers** — the drain, the render and the
+        eviction pass — because one file carries both halves of a document.
 
         Callers that need an order sort for themselves: a directory glob's order
         is the file system's, and leaning on it is how a render stops being

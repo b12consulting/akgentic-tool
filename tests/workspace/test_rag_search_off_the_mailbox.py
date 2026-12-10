@@ -148,9 +148,8 @@ def _seed_counting_row() -> None:
     ``EMBEDDING`` with ``batches_expected=2`` and ``batches_landed=0`` is what
     ``_counting_row`` needs to accept a report and what makes
     ``_on_embedding_result`` take the "one more batch to come" branch — so the
-    handler does not settle the file and the record the keyword leg reads is
-    unchanged by the report. The extraction half plus a matching digest is what
-    makes that leg hit at all.
+    handler does not settle the file and the record a hit is located through is
+    unchanged by the report.
     """
     sha = content_sha(_BODY.encode("utf-8"))
     YamlDocumentStore().put_document(
@@ -224,12 +223,17 @@ class _StallingStore:
     actor's own mailbox turn**, one ask per landing batch, which is the cheapest
     genuinely-on-the-indexing-path place to hold that mailbox open. A search must
     never reach it, so the ``adds`` list is what says whether one did.
+
+    ``keyword_search`` answers the same chunk ``search`` does — ``invoice.md``,
+    ordinal 0 — and never stalls: it is no property's seam, and with the vector leg
+    degraded it is what gives a search its one hit, located through one record read.
     """
 
     def __init__(self, stall: _Stall, add_stall: _Stall | None = None) -> None:
         self.stall = stall
         self.add_stall = add_stall if add_stall is not None else _Stall()
         self.searches: list[tuple[str, int, str | None, str | None]] = []
+        self.keyword_searches: list[tuple[str, int, str | None, str | None]] = []
         self.collections: list[str] = []
         self.adds: list[str] = []
 
@@ -260,20 +264,36 @@ class _StallingStore:
     ) -> SearchResult:
         self.searches.append((collection, top_k, scope, path_prefix))
         self.stall.hold()
-        return SearchResult(
-            status=CollectionStatus.READY,
-            hits=[
-                SearchHit(
-                    ref_type="workspace_chunk",
-                    ref_id="chunk-0",
-                    text=_HIT_TEXT,
-                    score=0.9,
-                    scope=scope,
-                    path="invoice.md",
-                    ordinal=0,
-                )
-            ],
-        )
+        return _the_hit(scope, 0.9)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        self.keyword_searches.append((collection, top_k, scope, path_prefix))
+        return _the_hit(scope, 1.0)
+
+
+def _the_hit(scope: str | None, score: float) -> SearchResult:
+    """The one chunk either leg of :class:`_StallingStore` answers."""
+    return SearchResult(
+        status=CollectionStatus.READY,
+        hits=[
+            SearchHit(
+                ref_type="workspace_chunk",
+                ref_id="chunk-0",
+                text=_HIT_TEXT,
+                score=score,
+                scope=scope,
+                path=_INDEXED_PATH,
+                ordinal=0,
+            )
+        ],
+    )
 
 
 class _StallingEmbedder:
@@ -592,7 +612,7 @@ class TestASearchAnswersWhileTheActorIsIndexing:
 
 
 class _Crowd:
-    """How many searches are inside the record listing at once, and the gate they wait at.
+    """How many searches are inside a record read at once, and the gate they wait at.
 
     The counter is the whole property. "Two searches both answered" proves
     nothing — one mailbox answers two asks in sequence and both callers get their
@@ -616,7 +636,7 @@ class _Crowd:
             if self.arrivals >= 2:
                 self.both_inside.set()
         assert self.release.wait(timeout=STALL_BACKSTOP_S), (
-            "a blocked listing was never released — the test leaked a blocked thread"
+            "a blocked record read was never released — the test leaked a blocked thread"
         )
 
 
@@ -633,7 +653,12 @@ _STORE_KEY = "blocking-yaml"
 
 
 class _BlockingDocumentStore(YamlDocumentStore):
-    """A real store that parks inside ``list_documents`` while :data:`_CROWD` is armed.
+    """A real store that parks inside ``get_document`` while :data:`_CROWD` is armed.
+
+    ``get_document`` is the one record read a search still makes — one per hit,
+    through ``_locate_chunk`` — since story 69-1 took the listing out of it. A
+    seam left on ``list_documents`` would never be reached, and the count would
+    stay at zero for a reason that has nothing to do with the mailbox.
 
     Registered through ``DOCUMENT_STORE_CLASSES``, which the store module
     documents as a mutable injection window — the shape ``factory_for`` already
@@ -642,9 +667,9 @@ class _BlockingDocumentStore(YamlDocumentStore):
     they were seeded.
     """
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
+    def get_document(self, tree_key: str, path: str) -> DocumentEntry | None:
         _CROWD.enter()
-        return super().list_documents(tree_key)
+        return super().get_document(tree_key, path)
 
 
 @pytest.fixture
@@ -663,8 +688,8 @@ def crowd() -> Iterator[_Crowd]:
 class TestTwoCardsOfOneTeamSearchAtOnce:
     """Property 3 — concurrency, stated as positions rather than as timing.
 
-    Two cards of one team, two searches, two threads, and **both inside the
-    record listing at the same instant**. One mailbox cannot produce that: the
+    Two cards of one team, two searches, two threads, and **both inside a
+    record read at the same instant**. One mailbox cannot produce that: the
     second search would be queued behind the first, the count would stay at one,
     and ``both_inside`` would never be set. So the count staying at one is exactly
     the red-before, and it arrives as a bounded assertion rather than as a hang.
@@ -684,8 +709,8 @@ class TestTwoCardsOfOneTeamSearchAtOnce:
         """Two search cards of one team over one tree, both reading the blocking store.
 
         The vector leg is degraded by an embedder that raises, so each search is
-        the keyword leg alone — which is the leg that reads the records and
-        therefore the one the seam sits in. ``_retrieval_bound()`` is asserted so
+        the store's keyword leg alone, and its one hit is located through one
+        record read — the seam. ``_retrieval_bound()`` is asserted so
         that a bind which resolved nothing cannot make the guard pass at the gate.
         """
         _seed_counting_row()
@@ -714,7 +739,7 @@ class TestTwoCardsOfOneTeamSearchAtOnce:
             built.append(card)
         return built
 
-    def test_both_searches_are_inside_the_listing_at_once(
+    def test_both_searches_are_inside_the_record_read_at_once(
         self, cards: list[WorkspaceTool], crowd: _Crowd
     ) -> None:
         """The count reaching two is the property; one mailbox cannot reach it."""
@@ -740,7 +765,7 @@ class TestTwoCardsOfOneTeamSearchAtOnce:
             thread.join(timeout=PROBE_JOIN_S)
 
         assert reached_two, (
-            "only one search was ever inside the record listing — the two are "
+            "only one search was ever inside the record read — the two are "
             "serialising, which is what a shared mailbox does and a shared file does not"
         )
         assert crowd.arrivals == 2

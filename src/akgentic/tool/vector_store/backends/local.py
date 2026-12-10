@@ -56,7 +56,7 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from akgentic.tool.vector_store.backends.inmemory import _entry_matches
+from akgentic.tool.vector_store.backends.inmemory import _entry_matches, _keyword_hits
 from akgentic.tool.vector_store.protocol import (
     CollectionStatus,
     SearchHit,
@@ -132,7 +132,8 @@ class LocalBackend:
     :class:`~akgentic.tool.vector_store.backends.inmemory.InMemoryBackend`'s
     reason: it holds numpy arrays. It satisfies ``VectorStoreService``
     structurally and adds no method to that protocol — ``create_collection`` /
-    ``add`` / ``remove`` / ``search`` are the whole surface (ADR-051 Decision 7).
+    ``add`` / ``remove`` / ``search`` / ``keyword_search`` are the whole surface
+    (ADR-051 Decision 7, ADR-063 §1).
 
     Args:
         root: The directory this backend hangs ``index/`` and ``locks/`` off.
@@ -350,6 +351,45 @@ class LocalBackend:
                 )
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search a collection for entries whose text carries a query term.
+
+        Takes exactly the hold :meth:`search` takes — the thread lock, a shared
+        ``flock`` and a reload when the stamp has moved — so a keyword query sees
+        another instance's write exactly when a similarity query would. The rule
+        is the in-memory backend's, reused rather than restated: a
+        case-insensitive substring test per term, through the predicate
+        :meth:`search` filters with.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to entries carrying this ``scope``.
+            path_prefix: Restrict the search to entries whose ``path`` starts with this.
+
+        Returns:
+            Up to ``top_k`` hits in index order, each scored ``1.0``, and
+            collection status ``READY``.
+
+        Raises:
+            ValueError: As :meth:`search` raises.
+        """
+        check_path_prefix(path_prefix)
+        check_shared_scope(collection, scope)
+        with self._lock, self._hold(collection, fcntl.LOCK_SH):
+            self._refresh_locked(collection)
+            index = self._get_index(collection)
+            hits = _keyword_hits(index, query, top_k, scope, path_prefix)
+        return SearchResult(hits=hits, status=CollectionStatus.READY)
+
     # ------------------------------------------------------------------
     # Locking — the file hold two processes share, lazily created
     # ------------------------------------------------------------------
@@ -366,7 +406,7 @@ class LocalBackend:
         a reload — one generator rather than two, because the only difference
         between a writer's hold and a reader's is that constant.
 
-        **Taken at the four public methods and nowhere below them, deliberately.**
+        **Taken at the five public methods and nowhere below them, deliberately.**
         A ``flock`` belongs to the open file description, not to the process, so a
         nested ``_hold`` on a second descriptor would block against this process's
         own exclusive hold and deadlock a single-threaded caller. The private

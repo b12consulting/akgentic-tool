@@ -37,8 +37,9 @@ the file rather than consulting a record of who wrote it.
 
 Retrieval degrades further **within** itself: with the capability on and no store reachable, every
 retrieval callable answers one sentence rather than raising, and a search whose embedding call fails
-falls back to its keyword leg. ("No store reachable" means the backend this card's `vector_store`
-names could not be built — on the `local` backend that is the **team's** `#VectorStore`,
+falls back to its keyword leg, which the store answers with no embedding. ("No store reachable"
+means the backend this card's `vector_store` names could not be built — on the `local` backend
+that is the **team's** `#VectorStore`,
 which files the index under the tree's sibling metadata directory, and on a cluster backend there is
 no actor at all, only a client that failed to connect. The in-memory backend is not a workspace
 backend: a card that names it explicitly is refused at bind, and a card that names no backend gets
@@ -927,10 +928,14 @@ heading path and re-synthesises a cut table's header row, so a read of `[start_l
 not contain those lines. Both are true and they are not reconciled.
 
 **A hit's text comes from the vector store, not from the cache**, which is what keeps a file whose
-extraction body was evicted both searchable and readable. That file loses only its lexical leg:
-the keyword search skips an evicted body rather than slicing it, and its stored offsets degrade to
-provenance. The consequence is worth stating plainly — `max_documents` bounds the size of the
-actor's state, **not** the size of the searchable corpus.
+extraction body was evicted both searchable and readable. That file loses **nothing**: both legs ask
+the store, the keyword leg through `keyword_search` over the text the store holds for every chunk,
+so an exact term in an evicted document is still a keyword hit. The consequence is worth stating
+plainly — `max_documents` bounds the size of the actor's state, **not** the size of the searchable
+corpus. The keyword leg matches a lowercased substring of any query term on the in-process backends
+(`local`, in-memory) and whole word tokens on a cluster backend, so `forecast` finds `forecasting`
+on the former only; and because the stored text begins with the chunk's heading path, a term that
+appears only in a heading is a keyword hit too.
 
 **`path_prefix` must not contain `*` or `?`, and a prefix carrying either is refused with a
 sentence.** Both are legal in a POSIX filename; both are wildcards in Weaviate's `Like` operator,
@@ -939,9 +944,11 @@ treats them literally. The v4 filter API offers no escape, so the same query wou
 two different things depending on where the collection happens to live. A prefix is a filter rather
 than a filename, so a shorter wildcard-free prefix still reaches the file.
 
-**Every failure degrades and none raises.** No vector store, an embedding call that fails or returns
-nothing, a search that fails: each yields one warning and the keyword leg alone. With retrieval off
-entirely the callable answers the same sentence its two siblings do.
+**Every failure degrades and none raises.** An embedding call that fails or returns nothing, or a
+`search` that fails: each yields one warning and the keyword leg alone. A `keyword_search` that
+fails yields one warning and the vector leg alone. Both legs failing — no vector store, or a
+collection that was never created — answers the unavailable sentence rather than claiming nothing
+matched. With retrieval off entirely the callable answers the same sentence its two siblings do.
 
 ### `NewFileMessage` — the handler an upload addresses
 

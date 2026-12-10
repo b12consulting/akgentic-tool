@@ -308,9 +308,9 @@ class DocumentsMixin(_DocumentsBase):
 
         **Two callers here** — :meth:`reap_abandoned_rows` and :meth:`_reconcile`,
         whose questions are both about every row on the tree at once. The render
-        and the keyword leg read the same listing card-side, through the same
-        cache: one file carries both halves of a document, so one listing still
-        serves every reader of either half.
+        reads the same listing card-side, through the same cache: one file carries
+        both halves of a document, so one listing still serves every reader of
+        either half.
 
         Callers that need an order sort for themselves: a directory glob's order
         is the file system's, and leaning on it is how a render stops being stable

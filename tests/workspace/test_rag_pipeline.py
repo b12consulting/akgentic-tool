@@ -93,7 +93,7 @@ _NO_HITS = (
 
 
 class FakeVectorStore:
-    """The store child as this actor uses it — four methods and an ordered log.
+    """The store child as this actor uses it — five methods and an ordered log.
 
     ``search`` answers from what ``add`` put in and ``remove`` took out, with no
     similarity at all: every held entry in the asked scope is a hit at score
@@ -154,6 +154,34 @@ class FakeVectorStore:
             for entry in self.held
             if (scope is None or entry.scope == scope)
             and (not path_prefix or (entry.path or "").startswith(path_prefix))
+        ]
+        return SearchResult(hits=hits[:top_k], status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """``search``'s answer narrowed to entries whose text carries a query term."""
+        self.calls.append(("keyword_search", (collection, top_k, scope, path_prefix)))
+        terms = [term.lower() for term in query.split()]
+        hits = [
+            SearchHit(
+                ref_type=entry.ref_type,
+                ref_id=entry.ref_id,
+                text=entry.text,
+                score=1.0,
+                scope=entry.scope,
+                path=entry.path,
+                ordinal=entry.ordinal,
+            )
+            for entry in self.held
+            if (scope is None or entry.scope == scope)
+            and (not path_prefix or (entry.path or "").startswith(path_prefix))
+            and any(term in entry.text.lower() for term in terms)
         ]
         return SearchResult(hits=hits[:top_k], status=CollectionStatus.READY)
 

@@ -12,6 +12,7 @@ import pytest
 
 from akgentic.tool.vector_store.backends.qdrant import QDRANT_URL_ENV
 from akgentic.tool.vector_store.protocol import (
+    CollectionStatus,
     SearchResult,
     VectorQuery,
     VectorStoreConfig,
@@ -53,6 +54,16 @@ class _StubBackend:
         query: VectorQuery | None = None,
     ) -> SearchResult | None:
         return None
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        return SearchResult(hits=[], status=CollectionStatus.READY)
 
 
 # ---------------------------------------------------------------------------
