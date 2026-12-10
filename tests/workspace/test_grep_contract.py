@@ -163,6 +163,17 @@ class TestWhichFiles:
 
         assert grep(fs, "TOKEN") == "late.dat:1: TOKEN line"
 
+    def test_the_binary_sniff_ends_exactly_at_8_kib(self, fs: Filesystem) -> None:
+        """Byte 8191 is the last one sniffed, byte 8192 the first one not."""
+        head = b"TOKEN line\n"
+        filler = b"x" * (8191 - len(head))
+        last_in = plant(fs.root, "last_in.dat", head + filler + b"\x00\n", mtime=2000)
+        first_out = plant(fs.root, "first_out.dat", head + filler + b"x\x00\n", mtime=1000)
+        assert last_in.read_bytes().index(b"\x00") == 8191
+        assert first_out.read_bytes().index(b"\x00") == 8192
+
+        assert grep(fs, "TOKEN") == "first_out.dat:1: TOKEN line"
+
     def test_gitignore_is_not_honoured(self, fs: Filesystem) -> None:
         plant(fs.root, ".gitignore", "ignored.txt\n")
         bait = plant(fs.root, "ignored.txt", "TOKEN ignored\n")
@@ -363,3 +374,14 @@ class TestRobustness:
 
         assert refused  # the patch was reached
         assert answer == "kept.txt:1: TOKEN kept"
+
+    def test_a_symlink_loop_in_the_tree_is_skipped(self, fs: Filesystem) -> None:
+        """One self-referential link must not take down every search of the tree."""
+        plant(fs.root, "kept.txt", "TOKEN kept\n")
+        loop = fs.root / "loop.txt"
+        loop.symlink_to("loop.txt")
+        assert loop.is_symlink()
+        with pytest.raises(OSError):
+            loop.stat()
+
+        assert grep(fs, "TOKEN") == "kept.txt:1: TOKEN kept"

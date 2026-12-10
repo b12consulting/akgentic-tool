@@ -210,7 +210,8 @@ def _grep_candidates(backend: Filesystem, search_root: Path, include_glob: str) 
        reaches the read and never spends the match budget.
     3. One ``stat`` — following symlinks, so an in-tree link is keyed by its
        in-tree target — answers both "regular file" and the mtime. A candidate
-       that vanished since the walk raises ``OSError`` and is skipped.
+       that vanished since the walk raises ``OSError`` and is skipped, and so
+       is a symlink loop, which one bad link must not turn into a failed call.
 
     ``Path.rglob`` does not descend into a symlinked directory, so a link to an
     ancestor neither loops nor duplicates.
@@ -222,11 +223,13 @@ def _grep_candidates(backend: Filesystem, search_root: Path, include_glob: str) 
     keyed: list[tuple[float, str, Path]] = []
     for candidate in search_root.rglob(include_glob or "*"):
         rel = candidate.relative_to(backend.root)
-        if ".git" in rel.parts or not backend.contains(candidate):
+        if ".git" in rel.parts:
             continue
         try:
+            if not backend.contains(candidate):
+                continue
             st = candidate.stat()
-        except OSError:
+        except (OSError, RuntimeError):  # RuntimeError: a symlink loop, on 3.12's resolve()
             continue
         if stat.S_ISREG(st.st_mode):
             keyed.append((-st.st_mtime, rel.as_posix(), candidate))
