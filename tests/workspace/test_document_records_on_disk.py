@@ -747,6 +747,41 @@ class TestTheReaperCoversEveryAbandonedRow:
 
         assert _row_on_disk(harness.actor, "a.md") == settled
 
+    def test_a_row_claimed_again_after_the_listing_is_not_re_queued(
+        self, harness: RagHarness
+    ) -> None:
+        """The age leg of the held re-check, at a status that did not move.
+
+        ``a.md`` is listed at ``EMBEDDING`` past the bound. Before this process gets
+        the record's lock, another one re-queues it, claims it and reaches
+        ``EMBEDDING`` again: the same status, with a fresh ``updated_at``. Only the
+        re-read row's age says a worker is live on it, so a re-check that read the
+        listed age would re-queue the file under that worker — a second paid run.
+        """
+        past = datetime.now(UTC) - timedelta(seconds=EMBEDDING_STALE_AFTER_S + 1)
+        seed_row(
+            harness.actor,
+            "a.md",
+            _row(RagStatus.EMBEDDING, past).model_copy(update={"path": "a.md"}),
+        )
+        claimed = _row(RagStatus.EMBEDDING, datetime.now(UTC)).model_copy(update={"path": "a.md"})
+
+        def claim_a(inner: YamlDocumentStore, tree_key: str, path: str) -> bool:
+            if path != "a.md":
+                return False
+            existing = inner.get_document(tree_key, path)
+            assert existing is not None
+            inner.put_document(tree_key, existing.model_copy(update={"row": claimed}))
+            return True
+
+        harness.actor.configure_document_cache(
+            DocumentCache(InterloperStore(in_hold=claim_a), WORKSPACE_PATH, 3, 100)
+        )
+
+        assert harness.actor.reap_abandoned_rows() is False
+
+        assert _row_on_disk(harness.actor, "a.md") == claimed
+
     def test_a_subclass_row_survives_the_re_queue_whole(self, harness: RagHarness) -> None:
         """Golden Rule 12: a copy-and-override, never a rebuild naming today's fields."""
         past = datetime.now(UTC) - timedelta(seconds=EMBEDDING_STALE_AFTER_S + 1)
@@ -1054,6 +1089,40 @@ class TestAMemberSurvivesTheStoreWhole:
         assert isinstance(written, _EntryWithExtraField), "an enumerated rebuild dropped the field"
         assert written.extra_field == "sentinel"
         assert written.extract is not None and written.extract.markdown == "# body"
+
+    def test_a_body_drop_preserves_a_record_field_the_write_path_never_heard_of(
+        self, workspaces_root: Path
+    ) -> None:
+        """The same rule at the third writer: ``apply_caps`` dropping a body to the char cap.
+
+        The subclass spec on the extract pins the inner copy only. A rebuild of the
+        record naming the three fields ``DocumentEntry`` has today keeps both halves
+        and loses a field of the record, so the record is what this one watches.
+        """
+        actor = _capped_actor()
+        captured = _CapturingStore()
+        actor.configure_document_cache(DocumentCache(captured, WORKSPACE_PATH, 10, 100))
+        captured.seed(
+            WORKSPACE_PATH,
+            _EntryWithExtraField(
+                path="a.md",
+                extract=DocumentExtract(
+                    path="a.md",
+                    source_sha=content_sha(b"a"),
+                    extractor_version=EXTRACTOR_VERSION,
+                    markdown="a" * 60,
+                    char_count=60,
+                    extracted_at=datetime.now(UTC) - timedelta(hours=1),
+                ),
+            ),
+        )
+
+        cache_of(actor).fill("b.md", content_sha(b"b"), EXTRACTOR_VERSION, "b" * 50)
+
+        [written] = [entry for entry in captured.written if entry.path == "a.md"]
+        assert isinstance(written, _EntryWithExtraField), "an enumerated rebuild dropped the field"
+        assert written.extra_field == "sentinel"
+        assert written.extract is not None and written.extract.markdown is None
 
     def test_a_whole_record_round_trips_through_the_yaml_encoding(
         self, workspaces_root: Path

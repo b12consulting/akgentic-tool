@@ -149,6 +149,28 @@ class TestTheSummaryModel:
         with pytest.raises(ValidationError):
             setattr(summary, "path", "b.md")  # noqa: B010 — assigning a frozen field is the test
 
+    @pytest.mark.parametrize(
+        ("half", "name", "value"),
+        [("row", "status", RagStatus.FAILED), ("extract", "has_body", False)],
+    )
+    def test_neither_half_of_a_summary_can_be_changed_in_place(
+        self, half: str, name: str, value: object
+    ) -> None:
+        """The halves are the objects the map shares, and each carries its own freeze.
+
+        A frozen ``DocumentSummary`` refuses ``summary.row = ...`` and still lets
+        ``summary.row.status = ...`` through, so the outer freeze proves nothing
+        about the fields every listing caller actually reads.
+        """
+        summary = DocumentSummary.of(
+            DocumentEntry(path="a.md", row=_row("a.md"), extract=_extract("a.md"))
+        )
+        target = getattr(summary, half)
+        assert target is not None
+
+        with pytest.raises(ValidationError):
+            setattr(target, name, value)
+
     def test_a_record_with_neither_half_summarises_to_neither(self) -> None:
         """An absent half stays absent; it is never a default-filled summary."""
         summary = DocumentSummary.of(DocumentEntry(path="a.md"))
@@ -269,6 +291,34 @@ class TestTheSummaryMap:
         store.list_summaries(TREE_KEY)
 
         remembered = store_module._SUMMARIES[gone.parent].files
+        assert set(remembered) == {_record_file(path) for path in FIVE if path != "b.md"}
+
+    def test_a_record_removed_between_the_glob_and_the_stat_is_skipped_and_forgotten(
+        self, roots: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ``OSError`` on the stat skips the file **and** drops its remembered summary.
+
+        The glob of this very listing still returned the file, so the prune at its
+        end cannot reach it: only the skip can forget it. The map is read for the
+        reason the spec above reads it — the listing answers the same either way.
+        """
+        store = YamlDocumentStore()
+        _seed(store)
+        store.list_summaries(TREE_KEY)
+        removed = _record_file("b.md")
+        globbed = store._record_files
+
+        def glob_then_remove(tree_key: str) -> list[Path]:
+            files = globbed(tree_key)
+            removed.unlink()
+            return files
+
+        monkeypatch.setattr(store, "_record_files", glob_then_remove)
+
+        listed = _listed(store)
+
+        assert set(listed) == {"a.md", "c.md", "d.md", "e.md"}
+        remembered = store_module._SUMMARIES[removed.parent].files
         assert set(remembered) == {_record_file(path) for path in FIVE if path != "b.md"}
 
     def test_the_map_is_shared_by_every_store_object(self, roots: Path, parses: list[str]) -> None:

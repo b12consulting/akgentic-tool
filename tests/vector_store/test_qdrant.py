@@ -685,6 +685,25 @@ class TestKeywordSearch:
             1.0,
         )
 
+    def test_a_page_holding_more_than_top_k_prefix_matches_answers_top_k(self) -> None:
+        """With a prefix the page asks for ``4 * top_k`` points, so the cut is the backend's.
+
+        Every point on the page passes the prefix, and the server is not what
+        stops at ``top_k`` here: the protocol's "at most ``top_k``" holds only
+        because the loop cuts inside the page.
+        """
+        backend, client = self._keyword_backend()
+        backend.create_collection("planning", VectorStoreParam())
+        client.scroll.return_value = (
+            [_point(f"on{n}", f"reports/{n}.md") for n in range(8)],
+            None,
+        )
+
+        result = backend.keyword_search("planning", "payment", 2, path_prefix="reports/")
+
+        assert client.scroll.call_args[1]["limit"] == 8
+        assert [hit.ref_id for hit in result.hits] == ["on0", "on1"]
+
     def test_a_blank_query_makes_no_call(self) -> None:
         backend, client = self._keyword_backend()
         backend.create_collection("planning", VectorStoreParam())

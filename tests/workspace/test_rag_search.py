@@ -1408,7 +1408,13 @@ class TestTheReadBudget:
         Twenty files carry the term, so a search that listed or read the tree
         would show it here. Listing is spied on twice: at the store's class, which
         any listing reaches, and on the card's cache, whose ``summaries()`` is the
-        only listing call a search could make.
+        only listing call a search could make. The drain's filtered read,
+        ``next_pending``, walks the same map and is spied on at the class too.
+
+        Reads are counted at both layers as well. Every store read must be one of
+        the cache's, so a read reaching past ``cache.entry`` to the store shows
+        here as a store read the cache never made — and the store-level count
+        being non-empty is what proves the class spies are live at all.
         """
         for number in range(20):
             search.index(f"doc-{number:02d}.md", _INVOICE, [_FIRST, _SECOND])
@@ -1418,15 +1424,31 @@ class TestTheReadBudget:
         cache = search.card._document_cache
         assert cache is not None
         listings: list[str] = []
+        pending_calls: list[str] = []
         entries_calls: list[None] = []
         reads: list[str] = []
+        store_reads: list[str] = []
         list_summaries = YamlDocumentStore.list_summaries
+        next_pending = YamlDocumentStore.next_pending
+        get_document = YamlDocumentStore.get_document
         summaries = cache.summaries
         entry = cache.entry
 
         def counting_listing(store: YamlDocumentStore, tree_key: str) -> list[DocumentSummary]:
             listings.append(tree_key)
             return list_summaries(store, tree_key)
+
+        def counting_pending(
+            store: YamlDocumentStore, tree_key: str, exclude: frozenset[str]
+        ) -> DocumentSummary | None:
+            pending_calls.append(tree_key)
+            return next_pending(store, tree_key, exclude)
+
+        def counting_get_document(
+            store: YamlDocumentStore, tree_key: str, path: str
+        ) -> DocumentEntry | None:
+            store_reads.append(path)
+            return get_document(store, tree_key, path)
 
         def counting_summaries() -> list[DocumentSummary]:
             entries_calls.append(None)
@@ -1437,15 +1459,18 @@ class TestTheReadBudget:
             return entry(path)
 
         monkeypatch.setattr(YamlDocumentStore, "list_summaries", counting_listing)
+        monkeypatch.setattr(YamlDocumentStore, "next_pending", counting_pending)
+        monkeypatch.setattr(YamlDocumentStore, "get_document", counting_get_document)
         monkeypatch.setattr(cache, "summaries", counting_summaries)
         monkeypatch.setattr(cache, "entry", counting_entry)
 
         answer = search.run("payment", top_k=3)
 
         assert answer.hits
-        assert (listings, entries_calls) == ([], [])
+        assert (listings, pending_calls, entries_calls) == ([], [], [])
         assert len(reads) <= 3
         assert len(reads) == len(answer.hits)
+        assert store_reads == reads
 
 
 class TestTheResultIsAModelAndNotAString:
