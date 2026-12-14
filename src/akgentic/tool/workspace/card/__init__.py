@@ -645,8 +645,9 @@ class WorkspaceTool(ReadFactories, WriteFactories, CardGate, ExecFactories, RagF
         # Unconditional for the same reason as the lock backend, and one line
         # later so the two failures are indistinguishable to an admin: a bad
         # ``AKGENTIC_DOCUMENT_STORE`` must fail the bind in front of whoever set
-        # it, not at the first document read. Constructing one creates nothing —
-        # the store is stateless and touches the disk only on a put.
+        # it, not at the first document read. Constructing one creates nothing:
+        # the store holds no per-tree state, and its listings share one
+        # process-wide summary map rather than building one per card.
         self._document_store = resolve_document_store()
         # Only when retrieval is on, for ``_bind_vector_store``'s own reason: a
         # bare ``WorkspaceTool()`` must create no ``#VectorStore`` and open no

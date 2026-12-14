@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -10,9 +11,15 @@ from akgentic.tool.vector_store.backends.inmemory import InMemoryBackend, _entry
 from akgentic.tool.vector_store.protocol import (
     PATH_PREFIX_REJECTED,
     CollectionStatus,
+    SearchHit,
     VectorStoreParam,
 )
 from akgentic.tool.vector_store.vector import VectorEntry
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from akgentic.tool.vector_store.protocol import VectorStoreService
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -266,8 +273,6 @@ class TestProtocolConformance:
 
     def test_satisfies_vector_store_service_protocol(self) -> None:
         """AC1: InMemoryBackend structurally implements VectorStoreService."""
-        from akgentic.tool.vector_store.protocol import VectorStoreService
-
         backend = InMemoryBackend()
         # Structural subtyping check: assign to protocol-typed variable
         svc: VectorStoreService = backend
@@ -620,3 +625,213 @@ class TestASharedCollectionRefusesAnUnscopedQuery:
         backend.create_collection("planning", config)
         assert backend.search("planning", [1.0, 0.0], top_k=3).hits == []
         backend.remove("planning", ["nothing"])  # does not raise
+
+
+# ---------------------------------------------------------------------------
+# keyword_search — the lexical leg, over the rows search sees
+# ---------------------------------------------------------------------------
+
+
+def _chunk(
+    ref_id: str,
+    text: str,
+    scope: str | None = None,
+    path: str | None = None,
+    ordinal: int | None = None,
+) -> VectorEntry:
+    """An entry whose text is the subject; every vector is the same unit vector."""
+    return VectorEntry(
+        ref_type="chunk",
+        ref_id=ref_id,
+        text=text,
+        vector=[1.0, 0.0],
+        scope=scope,
+        path=path,
+        ordinal=ordinal,
+    )
+
+
+class TestKeywordSearch:
+    """``keyword_search``: a case-insensitive substring test, over the rows ``search`` sees.
+
+    Written against a ``fresh`` factory rather than the ``backend`` fixture so the
+    local backend's suite runs every spec here unchanged, over its own files: the
+    two backends share the rule (``_keyword_hits``) and must share its behaviour.
+    """
+
+    @pytest.fixture()
+    def fresh(self) -> Callable[[], VectorStoreService]:
+        """Build one more backend; for this backend every call is a separate team."""
+        return InMemoryBackend
+
+    @pytest.fixture()
+    def two_instances(self) -> tuple[VectorStoreService, VectorStoreService]:
+        """Two backends that belong to two teams."""
+        return InMemoryBackend(), InMemoryBackend()
+
+    @staticmethod
+    def _holding(
+        store: VectorStoreService, collection: str, *entries: VectorEntry
+    ) -> VectorStoreService:
+        store.create_collection(collection, VectorStoreParam(dimension=2))
+        store.add(collection, list(entries))
+        return store
+
+    @staticmethod
+    def _ids(store: VectorStoreService, query: str, **kwargs: Any) -> list[str]:
+        collection = kwargs.pop("collection", "planning")
+        top_k = kwargs.pop("top_k", 10)
+        hits = store.keyword_search(collection, query, top_k, **kwargs).hits
+        return [hit.ref_id for hit in hits]
+
+    def test_a_term_matches_case_insensitively_as_a_substring(
+        self, fresh: Callable[[], VectorStoreService]
+    ) -> None:
+        store = self._holding(
+            fresh(),
+            "planning",
+            _chunk("pay", "Payments due on Friday"),
+            _chunk("fore", "Forecasting the quarter"),
+            _chunk("none", "nothing relevant"),
+        )
+
+        assert self._ids(store, "PAYMENT") == ["pay"]
+        assert self._ids(store, "forecast") == ["fore"]
+
+    def test_any_one_term_is_enough(self, fresh: Callable[[], VectorStoreService]) -> None:
+        store = self._holding(
+            fresh(), "planning", _chunk("refund", "the refund policy"), _chunk("none", "nothing")
+        )
+
+        assert self._ids(store, "bicycle refund") == ["refund"]
+
+    def test_a_hit_carries_text_path_ordinal_scope_and_score_one(
+        self, fresh: Callable[[], VectorStoreService]
+    ) -> None:
+        store = self._holding(
+            fresh(), "planning", _chunk("c1", "the payment terms", "A", "reports/a.md", 3)
+        )
+
+        result = store.keyword_search("planning", "payment", 5)
+
+        assert result.status is CollectionStatus.READY
+        assert result.hits == [
+            SearchHit(
+                ref_type="chunk",
+                ref_id="c1",
+                text="the payment terms",
+                score=1.0,
+                scope="A",
+                path="reports/a.md",
+                ordinal=3,
+            )
+        ]
+
+    def test_a_blank_query_matches_nothing(self, fresh: Callable[[], VectorStoreService]) -> None:
+        store = self._holding(fresh(), "planning", _chunk("c1", "anything at all"))
+
+        assert self._ids(store, "   ") == []
+        assert self._ids(store, "") == []
+
+    def test_top_k_cuts_the_hits(self, fresh: Callable[[], VectorStoreService]) -> None:
+        store = self._holding(
+            fresh(),
+            "planning",
+            _chunk("c1", "alpha one"),
+            _chunk("c2", "alpha two"),
+            _chunk("c3", "alpha three"),
+        )
+
+        assert self._ids(store, "alpha", top_k=2) == ["c1", "c2"]
+
+    def test_a_ref_id_answers_once(self, fresh: Callable[[], VectorStoreService]) -> None:
+        """Two rows under one ``ref_id`` (two scopes) are one hit, the first one met."""
+        store = self._holding(
+            fresh(),
+            "planning",
+            _chunk("same", "alpha in A", "A", "a.md"),
+            _chunk("same", "alpha in B", "B", "a.md"),
+        )
+
+        hits = store.keyword_search("planning", "alpha", 10).hits
+
+        assert [(hit.ref_id, hit.scope) for hit in hits] == [("same", "A")]
+
+    def test_the_keyword_query_sees_exactly_the_rows_search_sees(
+        self, fresh: Callable[[], VectorStoreService]
+    ) -> None:
+        """The isolation-parity spec: every predicate ``search`` has, the keyword query has.
+
+        Every entry's text carries ``alpha``, so the keyword rule matches all of them
+        and only the predicates decide. Every entry has the same vector, so a
+        similarity search with ``top_k`` = the entry count returns exactly the rows
+        its predicates let through. Asserting "scope B is absent" would pin only
+        the predicate the author thought of; asserting equality with ``search``
+        pins every one it has, and any it gains.
+        """
+        store = fresh()
+        for collection in ("workspace_chunks", "planning"):
+            self._holding(
+                store,
+                collection,
+                _chunk(f"{collection}-a1", "alpha", "A", "reports/a.md", 0),
+                _chunk(f"{collection}-a2", "alpha", "A", "notes/b.md", 0),
+                _chunk(f"{collection}-b1", "alpha", "B", "reports/a.md", 0),
+                _chunk(f"{collection}-b2", "alpha", "B", "notes/b.md", 0),
+            )
+        grid = [
+            (collection, scope, prefix)
+            for collection, scopes in (
+                ("workspace_chunks", ("A", "B")),
+                ("planning", (None, "A", "B")),
+            )
+            for scope in scopes
+            for prefix in (None, "reports/")
+        ]
+
+        for collection, scope, prefix in grid:
+            keyword = store.keyword_search(collection, "alpha", 4, scope=scope, path_prefix=prefix)
+            similar = store.search(collection, [1.0, 0.0], 4, scope=scope, path_prefix=prefix)
+            cell = (collection, scope, prefix)
+            seen = {hit.ref_id for hit in similar.hits}
+            assert {hit.ref_id for hit in keyword.hits} == seen, cell
+            assert keyword.hits, cell
+
+    def test_a_shared_collection_refuses_an_unscoped_keyword_query(
+        self, fresh: Callable[[], VectorStoreService]
+    ) -> None:
+        store = self._holding(fresh(), "workspace_chunks", _chunk("c1", "alpha", "A", "a.md"))
+
+        with pytest.raises(ValueError, match="workspace_chunks"):
+            store.keyword_search("workspace_chunks", "alpha", 5)
+
+    @pytest.mark.parametrize("prefix", ["docs/*", "docs/?ne.md"])
+    def test_a_wildcard_prefix_is_refused(
+        self, fresh: Callable[[], VectorStoreService], prefix: str
+    ) -> None:
+        store = self._holding(fresh(), "planning", _chunk("c1", "alpha", "A", "docs/one.md"))
+
+        with pytest.raises(ValueError) as excinfo:
+            store.keyword_search("planning", "alpha", 5, path_prefix=prefix)
+        assert str(excinfo.value) == PATH_PREFIX_REJECTED
+
+    def test_a_collection_never_created_raises(
+        self, fresh: Callable[[], VectorStoreService]
+    ) -> None:
+        with pytest.raises(ValueError, match="does not exist"):
+            fresh().keyword_search("planning", "alpha", 5)
+
+    def test_two_instances_share_no_rows(
+        self, two_instances: tuple[VectorStoreService, VectorStoreService]
+    ) -> None:
+        """Team isolation is structural here: one backend per team, no team predicate.
+
+        Cheap, and green under every mutation of the predicate above — it pins the
+        structure (team B's instance does not hold team A's rows), not a filter.
+        """
+        team_a, team_b = two_instances
+        self._holding(team_a, "planning", _chunk("secret", "alpha of team A"))
+        self._holding(team_b, "planning")
+
+        assert self._ids(team_a, "alpha") == ["secret"]
+        assert self._ids(team_b, "alpha") == []

@@ -1933,3 +1933,132 @@ class TestEveryObjectHasAStableUuid:
 
         first, second = batch.add_object.call_args_list
         assert first.kwargs["uuid"] == second.kwargs["uuid"]
+
+
+# ---------------------------------------------------------------------------
+# keyword_search — BM25 on ``text``, under the filter search sends
+# ---------------------------------------------------------------------------
+
+
+def _bm25_client() -> tuple[MagicMock, MagicMock]:
+    """Return (client, collection) whose ``near_vector`` and ``bm25`` yield no objects."""
+    mock_client, mock_collection = _empty_query_client()
+    mock_collection.query.bm25.return_value = MagicMock(objects=[])
+    return mock_client, mock_collection
+
+
+def _bm25_object(ref_id: str, score: float | None) -> MagicMock:
+    obj = MagicMock()
+    obj.properties = {
+        "ref_type": "chunk",
+        "ref_id": ref_id,
+        "text": f"payment {ref_id}",
+        "scope": "u/t",
+        "path": f"docs/{ref_id}.md",
+        "ordinal": 4,
+    }
+    obj.metadata.score = score
+    return obj
+
+
+class TestKeywordSearch:
+    """What was *sent*: the filter, the property and the limit of the BM25 query.
+
+    That BM25 answers at all on a class ``create_collection`` made is a fact about
+    the server, proved in ``test_weaviate_integration.py``.
+    """
+
+    @pytest.mark.parametrize(
+        ("collection_name", "expected"),
+        [
+            (
+                "planning",
+                [
+                    ("team_id", "equal", "team-42"),
+                    ("scope", "equal", "u/t"),
+                    ("path", "like", "docs/*"),
+                ],
+            ),
+            ("workspace_chunks", [("scope", "equal", "u/t"), ("path", "like", "docs/*")]),
+        ],
+        ids=["team-scoped", "shared"],
+    )
+    def test_the_bm25_filter_is_the_one_search_sends(
+        self, collection_name: str, expected: list[tuple[str, str, Any]]
+    ) -> None:
+        """The isolation-parity spec: the BM25 ``filters=`` equals ``near_vector``'s.
+
+        The team leg is asserted positively on the team-scoped case and absent on
+        the shared one, so both sides being equally wrong cannot pass.
+        """
+        client, collection = _bm25_client()
+        backend = _backend_with(client, collection_name)
+
+        backend.search(collection_name, [0.1], top_k=5, scope="u/t", path_prefix="docs/")
+        backend.keyword_search(collection_name, "payment", 5, scope="u/t", path_prefix="docs/")
+
+        sent = _legs(collection.query.bm25.call_args[1]["filters"])
+        assert sent == _legs(collection.query.near_vector.call_args[1]["filters"])
+        assert sent == expected
+
+    def test_bm25_searches_the_text_property_only(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning")
+
+        backend.keyword_search("planning", "payment terms", 7)
+
+        kwargs = collection.query.bm25.call_args[1]
+        assert kwargs["query"] == "payment terms"
+        assert kwargs["query_properties"] == ["text"]
+        assert kwargs["limit"] == 7
+        sys.modules["weaviate.classes.query"].MetadataQuery.assert_any_call(score=True)
+
+    def test_a_bm25_score_is_carried_and_a_missing_one_is_one(self) -> None:
+        client, collection = _bm25_client()
+        collection.query.bm25.return_value = MagicMock(
+            objects=[_bm25_object("scored", 2.5), _bm25_object("unscored", None)]
+        )
+        backend = _backend_with(client, "planning")
+
+        hits = backend.keyword_search("planning", "payment", 5).hits
+
+        assert [(hit.ref_id, hit.score) for hit in hits] == [("scored", 2.5), ("unscored", 1.0)]
+        assert (hits[0].text, hits[0].scope, hits[0].path, hits[0].ordinal) == (
+            "payment scored",
+            "u/t",
+            "docs/scored.md",
+            4,
+        )
+
+    def test_a_blank_query_makes_no_call(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning")
+
+        result = backend.keyword_search("planning", " \t ", 5)
+
+        assert result.hits == []
+        collection.query.bm25.assert_not_called()
+
+    def test_a_teamless_backend_refuses_a_team_scoped_keyword_query(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning", team_id=None)
+
+        with pytest.raises(ValueError, match="without a team_id"):
+            backend.keyword_search("planning", "payment", 5)
+        collection.query.bm25.assert_not_called()
+
+    def test_a_shared_collection_refuses_an_unscoped_keyword_query(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "workspace_chunks")
+
+        with pytest.raises(ValueError, match="workspace_chunks"):
+            backend.keyword_search("workspace_chunks", "payment", 5)
+        collection.query.bm25.assert_not_called()
+
+    def test_a_collection_never_bound_raises(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client)
+
+        with pytest.raises(ValueError, match="does not exist"):
+            backend.keyword_search("planning", "payment", 5)
+        collection.query.bm25.assert_not_called()

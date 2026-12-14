@@ -576,3 +576,47 @@ class VectorStoreActor(Akgent[VectorStoreConfig, VectorStoreState]):
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] search failed: %s", self.config.name, exc)
             return SearchResult(hits=[], status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search a collection for chunks whose stored text carries a query term.
+
+        Mirrors :meth:`search` branch for branch, so a keyword query degrades
+        exactly as a similarity query does: no backend is one warning and an
+        empty ``READY`` result; ``ValueError`` (a missing collection, a wildcard
+        prefix, an unscoped query on a shared collection) is re-raised as
+        ``RetriableError``; any other failure is one warning and an empty
+        ``READY`` result. Read-only — does not call
+        ``state.notify_state_change()``.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to entries carrying this ``scope``.
+            path_prefix: Restrict the search to entries whose ``path`` starts with this.
+
+        Returns:
+            Search results with hits and collection status.
+        """
+        backend = self._get_backend_for_collection(collection)
+        if backend is None:
+            logger.warning(
+                "[%s] Backend unavailable, returning empty keyword search", self.config.name
+            )
+            return SearchResult(hits=[], status=CollectionStatus.READY)
+        try:
+            return backend.keyword_search(
+                collection, query, top_k, scope=scope, path_prefix=path_prefix
+            )
+        except ValueError as exc:
+            raise RetriableError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] keyword search failed: %s", self.config.name, exc)
+            return SearchResult(hits=[], status=CollectionStatus.READY)

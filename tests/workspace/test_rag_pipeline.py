@@ -52,6 +52,7 @@ from akgentic.tool.workspace.documents.models import (
     RagStatus,
     chunk_id,
 )
+from akgentic.tool.workspace.documents.store import YamlDocumentStore
 from akgentic.tool.workspace.models import WorkspaceConfig, content_sha
 from akgentic.tool.workspace.rag.context import render_index_state
 from akgentic.tool.workspace.rag.params import RAGIGNORE_FILE, WorkspaceRagIndex
@@ -68,6 +69,7 @@ from akgentic.tool.workspace.workspace import FileEntry
 from tests.conftest import MockActorAddress
 from tests.workspace.conftest import (
     WORKSPACE_PATH,
+    InterloperStore,
     RecordingDocumentStore,
     attach_store,
     cache_of,
@@ -93,7 +95,7 @@ _NO_HITS = (
 
 
 class FakeVectorStore:
-    """The store child as this actor uses it — four methods and an ordered log.
+    """The store child as this actor uses it — five methods and an ordered log.
 
     ``search`` answers from what ``add`` put in and ``remove`` took out, with no
     similarity at all: every held entry in the asked scope is a hit at score
@@ -154,6 +156,34 @@ class FakeVectorStore:
             for entry in self.held
             if (scope is None or entry.scope == scope)
             and (not path_prefix or (entry.path or "").startswith(path_prefix))
+        ]
+        return SearchResult(hits=hits[:top_k], status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """``search``'s answer narrowed to entries whose text carries a query term."""
+        self.calls.append(("keyword_search", (collection, top_k, scope, path_prefix)))
+        terms = [term.lower() for term in query.split()]
+        hits = [
+            SearchHit(
+                ref_type=entry.ref_type,
+                ref_id=entry.ref_id,
+                text=entry.text,
+                score=1.0,
+                scope=entry.scope,
+                path=entry.path,
+                ordinal=entry.ordinal,
+            )
+            for entry in self.held
+            if (scope is None or entry.scope == scope)
+            and (not path_prefix or (entry.path or "").startswith(path_prefix))
+            and any(term in entry.text.lower() for term in terms)
         ]
         return SearchResult(hits=hits[:top_k], status=CollectionStatus.READY)
 
@@ -1337,6 +1367,49 @@ class TestReconciliation:
         assert harness.actor.index_paths("").endswith("0 removed")
 
         assert {"ghost.md", "waiting.md"} <= set(harness.rows)
+        assert harness.vs.of("remove") == []
+
+    def test_a_row_re_queued_after_the_listing_is_not_evicted(
+        self, harness: RagHarness, workspace_tree: Path
+    ) -> None:
+        """The in-flight test is made on the row read inside the hold, not on the listing.
+
+        ``a.md`` is settled and then deleted, so reconciliation lists it as a
+        settled row the walk no longer returns — an eviction candidate. Before
+        this process gets the record's lock, another one re-queues it: the
+        interloper's first hold on ``a.md`` writes it back to ``PENDING``. The
+        eviction must decide on that row. The record may since have been claimed
+        by the drain, so it is asserted present rather than at a status.
+        """
+        harness.enable()
+        self._settle(harness, workspace_tree, "a.md")
+        (workspace_tree / "a.md").unlink()
+        harness.vs.calls.clear()
+
+        def requeue_a(inner: YamlDocumentStore, tree_key: str, path: str) -> bool:
+            if path != "a.md":
+                return False
+            existing = inner.get_document(tree_key, path)
+            assert existing is not None and existing.row is not None
+            requeued = existing.row.model_copy(
+                update={"status": RagStatus.PENDING, "updated_at": datetime.now(UTC)}
+            )
+            inner.put_document(tree_key, existing.model_copy(update={"row": requeued}))
+            return True
+
+        current = cache_of(harness.actor)
+        harness.actor.configure_document_cache(
+            DocumentCache(
+                InterloperStore(in_hold=requeue_a),
+                WORKSPACE_PATH,
+                current.max_documents,
+                current.max_document_chars,
+            )
+        )
+
+        assert harness.actor.index_paths("").endswith("0 removed")
+
+        assert "a.md" in harness.rows
         assert harness.vs.of("remove") == []
 
     def test_a_failed_remove_keeps_the_record_stale_and_the_next_pass_retries(

@@ -226,3 +226,85 @@ def test_a_plain_class_is_refused_by_the_real_server(client: weaviate.WeaviateCl
         backend.create_collection(name, VectorStoreParam(dimension=3))
     with pytest.raises(ValueError, match="does not exist"):
         backend.add(name, [_entry("r1", [1.0, 0.0, 0.0])])
+
+
+def _chunk(ref_id: str, text: str, scope: str, path: str) -> VectorEntry:
+    """An entry carrying the three properties a keyword query reads or filters on.
+
+    ``_entry`` sets none of ``text`` (beyond a stub), ``scope`` or ``path``, so it
+    cannot tell a BM25 query on ``text`` or a scope / prefix leg apart from no
+    filter at all.
+    """
+    from akgentic.tool.vector_store.vector import VectorEntry
+
+    return VectorEntry(
+        ref_type="chunk", ref_id=ref_id, text=text, vector=[1.0, 0.0, 0.0], scope=scope, path=path
+    )
+
+
+@pytest.mark.parametrize("shape", ["named", "unnamed"])
+def test_bm25_answers_on_a_class_the_current_create_collection_made(
+    client: weaviate.WeaviateClient, shape: str
+) -> None:
+    """BM25 answers on ``text`` with no schema change, on both class shapes a cluster holds.
+
+    ``create_collection`` declares ``text`` with no index flags, so whether a BM25
+    query answers at all rests on the server default (``indexSearchable``). Only a
+    running server can prove that — for the ``named`` class the **current**
+    ``create_collection`` makes, and for the ``unnamed`` class an existing
+    deployment already holds. A failure here is a stop condition, not a fix:
+    turning on a flag is a schema change, and existing classes would need a
+    migration.
+    """
+    from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
+    from akgentic.tool.vector_store.protocol import VectorStoreParam
+
+    name = _class_name(f"bm25_{shape}")
+    param = VectorStoreParam(dimension=3)
+    if shape == "unnamed":
+        _create_unnamed_shape(client, name, multi_tenant=True)
+    backend = _backend(client)
+    backend.create_collection(name, param)
+    vectors = client.collections.get(name).config.get().vector_config
+    assert (set(vectors or {}) == {"default"}) is (shape == "named")
+    backend.add(
+        name,
+        [
+            _chunk("pay-a", "the payment terms are thirty days", "north", "reports/a.md"),
+            _chunk("pay-b", "payment terms for the south workspace", "south", "reports/b.md"),
+            _chunk("inv-a", "invoice number 4711", "north", "notes/c.md"),
+            _chunk("none-a", "nothing relevant here", "north", "reports/d.md"),
+        ],
+    )
+
+    def ids(query: str, **kwargs: str) -> set[str]:
+        return {hit.ref_id for hit in backend.keyword_search(name, query, 10, **kwargs).hits}
+
+    # The south row exists and BM25 finds it, so its absence below is the filter.
+    assert ids("payment") == {"pay-a", "pay-b"}
+    # A mixed-case term finds its row, and the north scope never returns the south row.
+    assert ids("PAYMENT", scope="north") == {"pay-a"}
+    # Any one of two terms is enough.
+    assert ids("bicycle invoice", scope="north") == {"inv-a"}
+    # The prefix filters.
+    assert ids("payment invoice", scope="north", path_prefix="reports/") == {"pay-a"}
+
+    hit = backend.keyword_search(name, "payment", 10, scope="north").hits[0]
+    assert (hit.text, hit.scope, hit.path) == (
+        "the payment terms are thirty days",
+        "north",
+        "reports/a.md",
+    )
+    assert hit.score > 0.0
+
+    # Two teams on one team-scoped class. Each team's keyword query sees exactly the
+    # rows its own similarity query sees, and team B's sees its own row only.
+    team_b = WeaviateBackend(client=client, team_id="team-b")
+    team_b.create_collection(name, param)
+    team_b.add(name, [_chunk("pay-team-b", "payment of team B", "north", "reports/e.md")])
+    payment_rows = {"pay-a", "pay-b", "pay-team-b"}
+    for team in (backend, team_b):
+        seen_by_search = {hit.ref_id for hit in team.search(name, [1.0, 0.0, 0.0], 10).hits}
+        seen_by_keyword = {hit.ref_id for hit in team.keyword_search(name, "payment", 10).hits}
+        assert seen_by_keyword == seen_by_search & payment_rows
+    assert {hit.ref_id for hit in team_b.keyword_search(name, "payment", 10).hits} == {"pay-team-b"}

@@ -40,6 +40,8 @@ from akgentic.tool.vector_store.protocol import (
 from akgentic.tool.vector_store.registry import BackendContext, BackendSpec, register_backend
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from qdrant_client import QdrantClient
     from qdrant_client import models as qmodels
 
@@ -69,6 +71,14 @@ PATH_PAYLOAD: str = "path"
 ORDINAL_PAYLOAD: str = "ordinal"
 """Payload key carrying the optional ``ordinal`` position within a document."""
 
+TEXT_PAYLOAD: str = "text"
+"""Payload key carrying the chunk's text — returned on every hit, and full-text indexed.
+
+``create_collection`` builds a word-tokenised, lowercased text index on it, which
+is what makes ``keyword_search``'s ``MatchText`` a case-insensitive word match
+rather than a case-sensitive substring scan.
+"""
+
 
 def _optional_str(value: object) -> str | None:
     """Return *value* as a string, or ``None`` when the payload key is absent.
@@ -83,6 +93,34 @@ def _optional_str(value: object) -> str | None:
         The value as a string, or ``None``.
     """
     return None if value is None else str(value)
+
+
+def _hit_of(payload: Mapping[str, object], score: float) -> SearchHit:
+    """The :class:`SearchHit` one stored point's *payload* answers as, scored *score*.
+
+    The one place a payload becomes a hit, so a similarity hit and a keyword hit
+    read the same keys the same way.
+    """
+    ordinal = payload.get(ORDINAL_PAYLOAD)
+    return SearchHit(
+        ref_type=str(payload.get("ref_type", "")),
+        ref_id=str(payload.get(REF_ID_PAYLOAD, "")),
+        text=str(payload.get(TEXT_PAYLOAD, "")),
+        score=score,
+        scope=_optional_str(payload.get(SCOPE_PAYLOAD)),
+        path=_optional_str(payload.get(PATH_PAYLOAD)),
+        ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
+    )
+
+
+def _path_starts_with(payload: Mapping[str, object], path_prefix: str) -> bool:
+    """Whether a stored point's ``path`` starts with *path_prefix* — the client-side leg.
+
+    Qdrant has no native prefix operator, so every read that takes a
+    ``path_prefix`` applies it here, to the payload it got back.
+    """
+    path = payload.get(PATH_PAYLOAD)
+    return isinstance(path, str) and path.startswith(path_prefix)
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +256,13 @@ class QdrantBackend:
         The distance metric is cosine, matching the ``VectorStoreService``
         similarity-score contract. An explicit non-cosine distance is rejected.
 
+        **Both branches end in the ``text`` payload index** :meth:`keyword_search`
+        relies on — the new collection's and the existing one's, which predates
+        the index on every deployment that already holds points. Qdrant builds it
+        from the points already stored and rewrites none of them, and asking for
+        an index that already exists is answered without error, so the call is
+        made on every bind rather than guarded by "only when new".
+
         Args:
             name: Unique collection identifier.
             config: Collection configuration.
@@ -228,14 +273,19 @@ class QdrantBackend:
         distance = self._resolve_distance(config)
         if self._client.collection_exists(name):
             self._require_existing_cosine(name)
-            self._collections_created.add(name)
-            if tenant:
-                self._collection_tenants[name] = tenant
-            return
-
-        self._client.create_collection(
+        else:
+            self._client.create_collection(
+                collection_name=name,
+                vectors_config=models.VectorParams(size=config.dimension, distance=distance),
+            )
+        self._client.create_payload_index(
             collection_name=name,
-            vectors_config=models.VectorParams(size=config.dimension, distance=distance),
+            field_name=TEXT_PAYLOAD,
+            field_schema=models.TextIndexParams(
+                type=models.TextIndexType.TEXT,
+                tokenizer=models.TokenizerType.WORD,
+                lowercase=True,
+            ),
         )
         self._collections_created.add(name)
         if tenant:
@@ -266,7 +316,7 @@ class QdrantBackend:
                 payload={
                     "ref_type": entry.ref_type,
                     REF_ID_PAYLOAD: entry.ref_id,
-                    "text": entry.text,
+                    TEXT_PAYLOAD: entry.text,
                     TEAM_ID_PAYLOAD: self._team_id or "",
                     **({TENANT_PAYLOAD: tenant} if tenant else {}),
                     **({SCOPE_PAYLOAD: entry.scope} if entry.scope is not None else {}),
@@ -344,8 +394,7 @@ class QdrantBackend:
                 offset=offset,
             )
             for point in points:
-                path = (point.payload or {}).get(PATH_PAYLOAD)
-                if isinstance(path, str) and path.startswith(path_prefix):
+                if _path_starts_with(point.payload or {}, path_prefix):
                     ids.append(point.id)
             if offset is None:
                 break
@@ -407,26 +456,110 @@ class QdrantBackend:
         hits: list[SearchHit] = []
         for point in response.points:
             payload = point.payload or {}
-            if path_prefix is not None:
-                path = payload.get(PATH_PAYLOAD)
-                if not (isinstance(path, str) and path.startswith(path_prefix)):
-                    continue
-            ordinal = payload.get(ORDINAL_PAYLOAD)
-            hits.append(
-                SearchHit(
-                    ref_type=str(payload.get("ref_type", "")),
-                    ref_id=str(payload.get(REF_ID_PAYLOAD, "")),
-                    text=str(payload.get("text", "")),
-                    score=max(0.0, float(point.score)),
-                    scope=_optional_str(payload.get(SCOPE_PAYLOAD)),
-                    path=_optional_str(payload.get(PATH_PAYLOAD)),
-                    ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
-                )
-            )
+            if path_prefix is not None and not _path_starts_with(payload, path_prefix):
+                continue
+            hits.append(_hit_of(payload, max(0.0, float(point.score))))
             if len(hits) >= top_k:
                 break
 
         return SearchResult(hits=hits, status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search this team's points for chunks whose text carries a query term.
+
+        **The predicate is :meth:`search`'s own**: ``_build_filter(collection,
+        None, scope=scope)`` — the team (or, on a shared collection, tenant) leg
+        and the ``scope`` leg — nested in a ``must`` beside one ``MatchText`` per
+        term in a ``should``, so any one term is enough and no term can widen the
+        predicate. ``MatchText`` is answered by the word-tokenised, lowercased
+        ``text`` index :meth:`create_collection` builds.
+
+        ``scroll`` does not rank, so every hit scores ``1.0``. ``path_prefix`` has
+        no native operator here, exactly as in :meth:`search`: it is applied
+        client-side, and paging continues until ``top_k`` hits pass or the
+        collection is exhausted.
+
+        A blank query answers no hits **before any client call**: a ``should``
+        with no conditions is not "nothing" to the server.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to points carrying this ``scope``.
+            path_prefix: Restrict the search to points whose ``path`` starts with this.
+
+        Returns:
+            Up to ``top_k`` hits, each scored ``1.0``.
+
+        Raises:
+            ValueError: As :meth:`search` raises.
+        """
+        from qdrant_client import models
+
+        check_path_prefix(path_prefix)
+        check_shared_scope(collection, scope)
+        self._check_collection(collection)
+        shared = self._build_filter(collection, None, scope=scope)
+        terms = query.split()
+        if not terms:
+            return SearchResult(hits=[], status=CollectionStatus.READY)
+        selector = models.Filter(
+            must=[
+                shared,
+                models.Filter(
+                    should=[
+                        models.FieldCondition(key=TEXT_PAYLOAD, match=models.MatchText(text=term))
+                        for term in terms
+                    ]
+                ),
+            ]
+        )
+        hits = self._scroll_hits(collection, selector, top_k, path_prefix)
+        return SearchResult(hits=hits, status=CollectionStatus.READY)
+
+    def _scroll_hits(
+        self,
+        collection: str,
+        selector: qmodels.Filter,
+        top_k: int,
+        path_prefix: str | None,
+    ) -> list[SearchHit]:
+        """Page through the points *selector* selects until ``top_k`` hits pass.
+
+        The paging shape of :meth:`_scroll_ids_matching_prefix`, kept for the
+        same reason: the prefix is applied client-side, so one page may hold
+        fewer passing points than it was asked for.
+        """
+        hits: list[SearchHit] = []
+        limit = top_k if path_prefix is None else top_k * 4
+        offset = None
+        while len(hits) < top_k:
+            points, offset = self._client.scroll(
+                collection_name=collection,
+                scroll_filter=selector,
+                limit=limit,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in points:
+                payload = point.payload or {}
+                if path_prefix is not None and not _path_starts_with(payload, path_prefix):
+                    continue
+                hits.append(_hit_of(payload, 1.0))
+                if len(hits) >= top_k:
+                    break
+            if offset is None:
+                break
+        return hits
 
     # ------------------------------------------------------------------
     # Query construction hooks (override in a subclass for bespoke behaviour)

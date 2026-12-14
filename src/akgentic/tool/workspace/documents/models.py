@@ -26,6 +26,8 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
+from pydantic import BaseModel, ConfigDict
+
 from akgentic.core.utils.serializer import SerializableBaseModel
 
 __all__ = [
@@ -38,10 +40,12 @@ __all__ = [
     "IN_MEMORY_MAX_DOCUMENT_CHARS",
     "RAG_COLLECTION",
     "DocumentExtract",
+    "ExtractSummary",
     "NewFileMessage",
     "RagChunk",
     "RagFile",
     "RagStatus",
+    "RowSummary",
     "chunk_id",
     "derived_document_caps",
     "evict_document_bodies",
@@ -383,6 +387,57 @@ class DocumentExtract(SerializableBaseModel):
     extracted_at: datetime
 
 
+class ExtractSummary(BaseModel):
+    """What a listing reads of one :class:`DocumentExtract` — never the body itself.
+
+    The extraction cache's eviction pass chooses its victims from these: it needs
+    the recency stamp, the size, and whether a body is still held, and nothing a
+    body contains.
+
+    **A plain ``BaseModel``, not a ``SerializableBaseModel``.** It is never
+    persisted, never sent in a message and never reconstructed into a record —
+    the shape ``RagSearchHit`` has for the same reason. **Frozen**, because the
+    store's summary map hands the same object to every caller in the process.
+
+    Attributes:
+        has_body: Whether ``markdown`` is present. An empty body is a body: it is
+            ``markdown is not None``, never its truthiness.
+        char_count: :attr:`DocumentExtract.char_count`, which survives a body drop.
+        extracted_at: :attr:`DocumentExtract.extracted_at` — the eviction order.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    has_body: bool
+    char_count: int
+    extracted_at: datetime
+
+
+class RowSummary(BaseModel):
+    """What a listing reads of one :class:`RagFile` — never its chunk list.
+
+    The chunk lists are most of a record's bytes and no listing caller reads
+    them: the render shows status, count and reason, and the reaper and the drain
+    select on status and age. A caller that **writes** re-reads the whole row
+    first, so nothing here ever reaches a write.
+
+    Plain and frozen for :class:`ExtractSummary`'s reasons.
+
+    Attributes:
+        status: :attr:`RagFile.status`.
+        chunk_count: :attr:`RagFile.chunk_count`.
+        reason: :attr:`RagFile.reason`.
+        updated_at: :attr:`RagFile.updated_at` — what the reaper's age bound reads.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    status: RagStatus
+    chunk_count: int
+    reason: str | None
+    updated_at: datetime
+
+
 class NewFileMessage(SerializableBaseModel):
     """Files have appeared in the tree from outside — index them (ADR-045 §5).
 
@@ -418,13 +473,13 @@ class NewFileMessage(SerializableBaseModel):
     force: bool = False
 
 
-def _bodied_chars(documents: dict[str, DocumentExtract]) -> int:
+def _bodied_chars(documents: dict[str, ExtractSummary]) -> int:
     """Sum ``char_count`` over the entries that still carry a body."""
-    return sum(entry.char_count for entry in documents.values() if entry.markdown is not None)
+    return sum(entry.char_count for entry in documents.values() if entry.has_body)
 
 
 def evict_document_bodies(
-    documents: dict[str, DocumentExtract], *, max_documents: int, max_document_chars: int
+    documents: dict[str, ExtractSummary], *, max_documents: int, max_document_chars: int
 ) -> list[str]:
     """Bring *documents* back under both caps, least-recently-used first.
 
@@ -433,6 +488,11 @@ def evict_document_bodies(
     order, so **the caller owns the recency order** and this function only obeys
     it. The caller builds the mapping sorted by ``extracted_at``, which is the
     only stamp there is: a hit records nothing, because a read may not write.
+
+    **It decides over summaries, never over records** (story 69-2). The caller
+    lists :class:`ExtractSummary` objects — no body is parsed to choose a victim
+    — and applies each verdict to a record it re-reads first, so a body dropped
+    here is a ``has_body`` flag flipped on a copy and nothing else.
 
     **Two caps, two different remedies**, because they answer two different
     pressures:
@@ -459,7 +519,7 @@ def evict_document_bodies(
     the record whenever a row is left in it.
 
     Args:
-        documents: The cache, mutated in place.
+        documents: The cache's summaries, mutated in place.
         max_documents: Cap on the number of entries.
         max_document_chars: Cap on the characters held across bodied entries.
 
@@ -473,9 +533,7 @@ def evict_document_bodies(
         del documents[oldest]
         evicted.append(oldest)
     while _bodied_chars(documents) > max_document_chars:
-        victim = next(
-            (path for path, entry in documents.items() if entry.markdown is not None), None
-        )
+        victim = next((path for path, entry in documents.items() if entry.has_body), None)
         if victim is None:
             # Every body is already gone and the cap is still exceeded, which a
             # cap below one document's size makes reachable. Nothing is left to
@@ -483,7 +541,7 @@ def evict_document_bodies(
             break
         # Golden Rule #12: copy and override the one field that changes. A
         # field-by-field rebuild is correct on the day it is written and
-        # silently destroys the seventh field the day one is added.
-        documents[victim] = documents[victim].model_copy(update={"markdown": None})
+        # silently destroys the field added after it.
+        documents[victim] = documents[victim].model_copy(update={"has_body": False})
         evicted.append(victim)
     return evicted

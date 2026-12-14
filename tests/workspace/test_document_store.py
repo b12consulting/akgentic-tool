@@ -34,6 +34,7 @@ from akgentic.tool.workspace import (
     meta_dir_for,
     resolve_document_store,
 )
+from akgentic.tool.workspace.documents import store as store_module
 
 TREE_KEY = "scope-a/notes"
 
@@ -216,12 +217,12 @@ class TestOneProcessWritesAndAnotherReads:
         assert entry.row.status is RagStatus.EMBEDDED
 
     def test_a_second_store_object_lists_the_first_ones_writes(self, roots: Path) -> None:
-        """The listing reads the directory, not an in-memory index."""
+        """The listing reads the directory through a stat-checked map."""
         writer = YamlDocumentStore()
         reader = YamlDocumentStore()
         for name in ("a.md", "b.md", "c.md"):
             writer.put_document(TREE_KEY, DocumentEntry(path=name, extract=_extract(name)))
-        assert {entry.path for entry in reader.list_documents(TREE_KEY)} == {
+        assert {entry.path for entry in reader.list_summaries(TREE_KEY)} == {
             "a.md",
             "b.md",
             "c.md",
@@ -242,7 +243,7 @@ class TestATornWriteLeavesThePreviousFile:
 
     They are kept because what they still assert is true and worth holding — a
     serialisation failure leaves the good record intact and drops no debris into
-    ``list_documents``' glob. The atomicity itself is guarded where it now lives,
+    the listing's glob. The atomicity itself is guarded where it now lives,
     in ``test_locks_spine.py::TestTheSpineAtomicWriteLeavesNoPartialFile``, which
     injects at the replace — the one point where a fully written temp file exists.
     """
@@ -274,7 +275,7 @@ class TestATornWriteLeavesThePreviousFile:
     def test_no_temporary_file_is_left_behind(
         self, roots: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Debris would make ``list_documents`` trip over a half-written record."""
+        """Debris would make ``list_summaries`` trip over a half-written record."""
         store = YamlDocumentStore()
         store.put_document(TREE_KEY, DocumentEntry(path="a.md", extract=_extract("a.md")))
 
@@ -368,6 +369,30 @@ class TestEvictionAndUnreadableFiles:
         assert store.get_document(TREE_KEY, "a.md") is None
         assert corrupt.exists()
 
+    @pytest.mark.skipif(not hasattr(yaml, "CSafeLoader"), reason="PyYAML built without libyaml")
+    def test_records_are_parsed_by_libyaml_when_it_is_there(self) -> None:
+        """The pure-Python parser makes the first listing of a tree cost seconds."""
+        assert store_module.RECORD_LOADER is yaml.CSafeLoader
+
+    def test_every_record_parse_goes_through_the_record_loader(
+        self, roots: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A read or a listing that calls ``yaml.safe_load`` is back on the slow parser."""
+        store = YamlDocumentStore()
+        store.put_document(TREE_KEY, DocumentEntry(path="a.md", extract=_extract("a.md")))
+        loaders: list[object] = []
+        real_load = yaml.load
+
+        def spy(stream: str, Loader: type[yaml.SafeLoader]) -> object:  # noqa: N803 — yaml's name
+            loaders.append(Loader)
+            return real_load(stream, Loader=Loader)
+
+        monkeypatch.setattr(yaml, "load", spy)
+        assert store.get_document(TREE_KEY, "a.md") is not None
+        assert [summary.path for summary in store.list_summaries(TREE_KEY)] == ["a.md"]
+        assert len(loaders) == 2
+        assert all(loader is store_module.RECORD_LOADER for loader in loaders)
+
     def test_a_file_the_model_rejects_is_a_miss_and_is_left_in_place(self, roots: Path) -> None:
         """Valid YAML carrying the wrong shape is the same class of problem."""
         store = YamlDocumentStore()
@@ -384,12 +409,12 @@ class TestEvictionAndUnreadableFiles:
         store.put_document(TREE_KEY, DocumentEntry(path="bad.md", extract=_extract("bad.md")))
         bad = _rag_dir() / f"{hashlib.sha256(b'bad.md').hexdigest()}.yaml"
         bad.write_text("{ nope")
-        listed = store.list_documents(TREE_KEY)
+        listed = store.list_summaries(TREE_KEY)
         assert [entry.path for entry in listed] == ["good.md"]
 
     def test_listing_a_tree_with_no_directory_is_empty(self, roots: Path) -> None:
         """The ordinary state of a workspace that has never read a document."""
-        assert YamlDocumentStore().list_documents(TREE_KEY) == []
+        assert YamlDocumentStore().list_summaries(TREE_KEY) == []
 
 
 class TestTheFilteredRead:

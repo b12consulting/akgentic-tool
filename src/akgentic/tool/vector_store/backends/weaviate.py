@@ -25,6 +25,8 @@ from akgentic.tool.vector_store.protocol import (
 from akgentic.tool.vector_store.registry import BackendContext, BackendSpec, register_backend
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import weaviate
     import weaviate.collections
     from weaviate.collections.classes.filters import FilterReturn
@@ -167,6 +169,24 @@ def _optional_str(value: object) -> str | None:
         The value as a string, or ``None``.
     """
     return None if value is None else str(value)
+
+
+def _hit_of(props: Mapping[str, object], score: float) -> SearchHit:
+    """The :class:`SearchHit` one returned object's *props* answer as, scored *score*.
+
+    The one place an object's properties become a hit, so a similarity hit and a
+    keyword hit read the same properties the same way.
+    """
+    ordinal = props.get(ORDINAL_PROPERTY)
+    return SearchHit(
+        ref_type=str(props.get("ref_type", "")),
+        ref_id=str(props.get("ref_id", "")),
+        text=str(props.get("text", "")),
+        score=score,
+        scope=_optional_str(props.get(SCOPE_PROPERTY)),
+        path=_optional_str(props.get(PATH_PROPERTY)),
+        ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -506,24 +526,69 @@ class WeaviateBackend:
         threshold = query.score_threshold if query else None
         hits: list[SearchHit] = []
         for obj in result.objects:
-            props = obj.properties
             distance = obj.metadata.distance if obj.metadata and obj.metadata.distance else 0.0
             score = max(0.0, 1.0 - distance)
             if threshold is not None and score < threshold:
                 continue
-            ordinal = props.get(ORDINAL_PROPERTY)
-            hits.append(
-                SearchHit(
-                    ref_type=str(props.get("ref_type", "")),
-                    ref_id=str(props.get("ref_id", "")),
-                    text=str(props.get("text", "")),
-                    score=score,
-                    scope=_optional_str(props.get(SCOPE_PROPERTY)),
-                    path=_optional_str(props.get(PATH_PROPERTY)),
-                    ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
-                )
-            )
+            hits.append(_hit_of(obj.properties, score))
 
+        return SearchResult(hits=hits, status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search this team's objects for chunks whose text carries a query term.
+
+        A BM25 query on the ``text`` property, through the **same tenanted handle**
+        and the **same** ``filters=`` :meth:`search` sends — :meth:`_build_filter`
+        over the same arguments — so the team leg, the scope and the prefix are
+        applied on the cluster before ``limit``, exactly as for a similarity
+        query. BM25 ORs the terms, and the property's default word tokenisation
+        lowercases them. No schema change: ``text`` is declared without index
+        flags, and the server default makes it BM25-searchable.
+
+        A blank query answers no hits **before any client call**: an empty BM25
+        query is not "nothing" to the server.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to objects carrying this ``scope``.
+            path_prefix: Restrict the search to objects whose ``path`` starts with this.
+
+        Returns:
+            Up to ``top_k`` hits in BM25 order, each carrying its BM25 score (or
+            ``1.0`` when the server returns none).
+
+        Raises:
+            ValueError: As :meth:`search` raises.
+        """
+        from weaviate.classes.query import MetadataQuery
+
+        check_path_prefix(path_prefix)
+        check_shared_scope(collection, scope)
+        col = self._get_collection(collection)
+        filters = self._build_filter(collection, None, scope=scope, path_prefix=path_prefix)
+        if not query.split():
+            return SearchResult(hits=[], status=CollectionStatus.READY)
+
+        result = col.query.bm25(
+            query=query,
+            query_properties=["text"],
+            filters=filters,
+            limit=top_k,
+            return_metadata=MetadataQuery(score=True),
+        )
+        hits = [
+            _hit_of(obj.properties, 1.0 if obj.metadata.score is None else obj.metadata.score)
+            for obj in result.objects
+        ]
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
     # ------------------------------------------------------------------

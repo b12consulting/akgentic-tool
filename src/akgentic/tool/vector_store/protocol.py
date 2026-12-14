@@ -631,16 +631,22 @@ class VectorQuery(SerializableBaseModel):
 
 
 class SearchHit(SerializableBaseModel):
-    """A single result from a vector similarity search.
+    """A single result from a similarity or a keyword search.
 
     References the source object via ``ref_type`` and ``ref_id`` with the
-    original text and cosine similarity ``score``.
+    original text and a ``score`` whose meaning depends on the search that
+    produced it.
     """
 
     ref_type: str = Field(description="Domain-specific type label for the referenced object")
     ref_id: str = Field(description="Identifier of the referenced object")
     text: str = Field(description="The text that was embedded")
-    score: float = Field(description="Cosine similarity score")
+    score: float = Field(
+        description=(
+            "Cosine similarity for a similarity search. For a keyword search, the "
+            "backend's lexical score, or 1.0 when it has none."
+        )
+    )
     scope: str | None = Field(
         default=None,
         description=(
@@ -666,11 +672,17 @@ class SearchHit(SerializableBaseModel):
 class SearchResult(SerializableBaseModel):
     """Aggregated search response from the vector store.
 
-    Contains the ranked list of ``SearchHit`` items together with collection
-    status metadata.
+    Contains the ``SearchHit`` items together with collection status metadata.
+    Similarity hits are ranked by score; keyword hits are ranked only by a
+    backend that has a lexical score, and come in its own order otherwise.
     """
 
-    hits: list[SearchHit] = Field(description="Ranked search results")
+    hits: list[SearchHit] = Field(
+        description=(
+            "Search results: ranked by score for a similarity search; for a keyword "
+            "search, ranked only when the backend has a lexical score."
+        )
+    )
     status: CollectionStatus = Field(description="Current collection lifecycle state")
 
 
@@ -707,7 +719,9 @@ class VectorStoreService(Protocol):
     """Structural contract for a centralised vector storage backend.
 
     Implementations manage named collections, handle ingestion, removal,
-    and similarity search without exposing backend details.
+    similarity search and keyword search without exposing backend details.
+    A similarity search scores and ranks by cosine similarity; a keyword
+    search's scores and order are backend-specific (see ``SearchHit.score``).
     """
 
     def create_collection(self, name: str, config: VectorStoreParam) -> None:
@@ -793,6 +807,55 @@ class VectorStoreService(Protocol):
         Raises:
             ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
                 :func:`check_path_prefix`.
+        """
+        ...
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search a collection for chunks whose stored text carries a query term.
+
+        The lexical counterpart of :meth:`search`, answered by the backend over the
+        text it already stores for every indexed chunk (ADR-063 §1). Every
+        implementation honours this contract:
+
+        - **Matching.** A chunk matches when its stored text carries at least one
+          whitespace-separated term of *query*, case-insensitively. An in-process
+          backend tests a substring; a cluster backend tokenises into words, so
+          ``forecast`` need not match ``forecasting`` there.
+        - **Isolation.** The predicates are exactly those :meth:`search` applies —
+          ``scope``, ``path_prefix`` and the backend's team or tenant isolation —
+          built by the **same** code :meth:`search` uses. :func:`check_path_prefix`
+          and :func:`check_shared_scope` raise exactly as they do for :meth:`search`.
+        - **No embedding.** It answers when the embedder is down.
+        - **Hits.** :class:`SearchHit` s carrying ``ref_type``, ``ref_id``, ``text``,
+          ``scope``, ``path`` and ``ordinal``, built as :meth:`search` builds them.
+          ``score`` is the backend's lexical score, or ``1.0`` when it has none.
+        - **Blank query.** A query with no terms (``query.split() == []``) answers
+          no hits, and a cluster backend answers it before any client call: an empty
+          lexical query is never sent, because a server's answer to one is not
+          "nothing".
+        - **Collection never created.** It raises as :meth:`search` does.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to entries carrying this ``scope``.
+            path_prefix: Restrict the search to entries whose ``path`` starts with this.
+
+        Returns:
+            Search results with hits and collection status.
+
+        Raises:
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
+                :func:`check_path_prefix` — when a shared collection is queried
+                without a scope, or when the collection has not been created.
         """
         ...
 
