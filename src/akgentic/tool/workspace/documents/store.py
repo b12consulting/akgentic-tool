@@ -297,8 +297,12 @@ class DocumentStore(Protocol):
           is held.
         - **(c)** A backend may cache summaries. Every answer must reflect every
           write completed before the call began, except that a network share may
-          lag by its attribute-cache delay. :meth:`get_document` never answers
-          from such a cache, and no read inside a :meth:`hold` does.
+          lag by its attribute-cache delay, and a stat-checked cache may miss two
+          rewrites between listings that bring the first inode back at the same
+          size within one mtime tick, until the next change. That miss is
+          display-only, because every writer re-reads before writing.
+          :meth:`get_document` never answers from such a cache, and no read
+          inside a :meth:`hold` does.
         """
         ...
 

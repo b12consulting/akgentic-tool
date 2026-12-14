@@ -226,8 +226,8 @@ The Weaviate helpers live in the Weaviate backend module, not the package root, 
 A backend is any object satisfying the `VectorStoreService` protocol (`create_collection`, `add`,
 `remove`, `search`, `keyword_search`). Backends register themselves by name; the actor resolves
 and routes to them through the registry and **never switches on a backend string**, so adding one
-needs no edit to the actor or the protocol. `inmemory`, `weaviate`, and `qdrant` are just the
-three built-ins, each registered the same way a third party would register its own.
+needs no edit to the actor or the protocol. `inmemory`, `local`, `weaviate`, and `qdrant` are just
+the four built-ins, each registered the same way a third party would register its own.
 
 ### The capability table
 
@@ -246,6 +246,7 @@ three built-ins, each registered the same way a third party would register its o
 | Built-in | `persists_in_actor_state` | `selectable_as_default` | Provisioned by |
 |---|---|---|---|
 | `inmemory` | `True` | `False` | always available |
+| `local` | `False` | `False` | a filesystem `root`; the workspace names it |
 | `weaviate` | `False` | `True` | `AKGENTIC_WEAVIATE_URL` |
 | `qdrant` | `False` | `True` | `AKGENTIC_QDRANT_URL` |
 
@@ -264,8 +265,8 @@ class PineconeBackend:                       # satisfies VectorStoreService stru
         ...
     def create_collection(self, name, config): ...
     def add(self, collection, entries): ...
-    def remove(self, collection, ref_ids): ...
-    def search(self, collection, query_vector, top_k, query=None): ...
+    def remove(self, collection, ref_ids, scope=None, path_prefix=None): ...
+    def search(self, collection, query_vector, top_k, scope=None, path_prefix=None, query=None): ...
     def keyword_search(self, collection, query, top_k, scope=None, path_prefix=None): ...
 
 register_backend(BackendSpec(

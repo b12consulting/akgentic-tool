@@ -631,16 +631,22 @@ class VectorQuery(SerializableBaseModel):
 
 
 class SearchHit(SerializableBaseModel):
-    """A single result from a vector similarity search.
+    """A single result from a similarity or a keyword search.
 
     References the source object via ``ref_type`` and ``ref_id`` with the
-    original text and cosine similarity ``score``.
+    original text and a ``score`` whose meaning depends on the search that
+    produced it.
     """
 
     ref_type: str = Field(description="Domain-specific type label for the referenced object")
     ref_id: str = Field(description="Identifier of the referenced object")
     text: str = Field(description="The text that was embedded")
-    score: float = Field(description="Cosine similarity score")
+    score: float = Field(
+        description=(
+            "Cosine similarity for a similarity search. For a keyword search, the "
+            "backend's lexical score, or 1.0 when it has none."
+        )
+    )
     scope: str | None = Field(
         default=None,
         description=(
@@ -666,11 +672,17 @@ class SearchHit(SerializableBaseModel):
 class SearchResult(SerializableBaseModel):
     """Aggregated search response from the vector store.
 
-    Contains the ranked list of ``SearchHit`` items together with collection
-    status metadata.
+    Contains the ``SearchHit`` items together with collection status metadata.
+    Similarity hits are ranked by score; keyword hits are ranked only by a
+    backend that has a lexical score, and come in its own order otherwise.
     """
 
-    hits: list[SearchHit] = Field(description="Ranked search results")
+    hits: list[SearchHit] = Field(
+        description=(
+            "Search results: ranked by score for a similarity search; for a keyword "
+            "search, ranked only when the backend has a lexical score."
+        )
+    )
     status: CollectionStatus = Field(description="Current collection lifecycle state")
 
 
@@ -707,7 +719,9 @@ class VectorStoreService(Protocol):
     """Structural contract for a centralised vector storage backend.
 
     Implementations manage named collections, handle ingestion, removal,
-    and similarity search without exposing backend details.
+    similarity search and keyword search without exposing backend details.
+    A similarity search scores and ranks by cosine similarity; a keyword
+    search's scores and order are backend-specific (see ``SearchHit.score``).
     """
 
     def create_collection(self, name: str, config: VectorStoreParam) -> None:

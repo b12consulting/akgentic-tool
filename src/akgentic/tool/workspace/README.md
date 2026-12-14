@@ -931,7 +931,7 @@ not contain those lines. Both are true and they are not reconciled.
 extraction body was evicted both searchable and readable. That file loses **nothing**: both legs ask
 the store, the keyword leg through `keyword_search` over the text the store holds for every chunk,
 so an exact term in an evicted document is still a keyword hit. The consequence is worth stating
-plainly — `max_documents` bounds the size of the actor's state, **not** the size of the searchable
+plainly — `max_documents` bounds the cached document bodies, **not** the size of the searchable
 corpus. The keyword leg matches a lowercased substring of any query term on the in-process backends
 (`local`, in-memory) and whole word tokens on a cluster backend, so `forecast` finds `forecasting`
 on the former only; and because the stored text begins with the chunk's heading path, a term that
