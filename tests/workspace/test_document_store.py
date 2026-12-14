@@ -34,6 +34,7 @@ from akgentic.tool.workspace import (
     meta_dir_for,
     resolve_document_store,
 )
+from akgentic.tool.workspace.documents import store as store_module
 
 TREE_KEY = "scope-a/notes"
 
@@ -367,6 +368,30 @@ class TestEvictionAndUnreadableFiles:
         corrupt.write_text("{ this is not: valid: yaml: at all")
         assert store.get_document(TREE_KEY, "a.md") is None
         assert corrupt.exists()
+
+    @pytest.mark.skipif(not hasattr(yaml, "CSafeLoader"), reason="PyYAML built without libyaml")
+    def test_records_are_parsed_by_libyaml_when_it_is_there(self) -> None:
+        """The pure-Python parser makes the first listing of a tree cost seconds."""
+        assert store_module.RECORD_LOADER is yaml.CSafeLoader
+
+    def test_every_record_parse_goes_through_the_record_loader(
+        self, roots: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A read or a listing that calls ``yaml.safe_load`` is back on the slow parser."""
+        store = YamlDocumentStore()
+        store.put_document(TREE_KEY, DocumentEntry(path="a.md", extract=_extract("a.md")))
+        loaders: list[object] = []
+        real_load = yaml.load
+
+        def spy(stream: str, Loader: type[yaml.SafeLoader]) -> object:  # noqa: N803 — yaml's name
+            loaders.append(Loader)
+            return real_load(stream, Loader=Loader)
+
+        monkeypatch.setattr(yaml, "load", spy)
+        assert store.get_document(TREE_KEY, "a.md") is not None
+        assert [summary.path for summary in store.list_summaries(TREE_KEY)] == ["a.md"]
+        assert len(loaders) == 2
+        assert all(loader is store_module.RECORD_LOADER for loader in loaders)
 
     def test_a_file_the_model_rejects_is_a_miss_and_is_left_in_place(self, roots: Path) -> None:
         """Valid YAML carrying the wrong shape is the same class of problem."""

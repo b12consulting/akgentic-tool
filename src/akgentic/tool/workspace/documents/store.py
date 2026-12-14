@@ -114,6 +114,16 @@ DOCUMENT_FILE_SUFFIX = ".yaml"
 RECORD_LOCK_PREFIX = "record-"
 """What a document record's lock file is named, before the digest of its path."""
 
+RECORD_LOADER: type[yaml.SafeLoader] | type[yaml.CSafeLoader] = getattr(
+    yaml, "CSafeLoader", yaml.SafeLoader
+)
+"""The loader of :func:`_parse_record`: libyaml's when PyYAML was built with it.
+
+Same data as ``yaml.SafeLoader``, several times faster. A listing with no summary
+to reuse, the first one of a process above all, parses every record of the tree,
+and every read from disk parses one.
+"""
+
 DEFAULT_DOCUMENT_STORE = "yaml"
 """What ``AKGENTIC_DOCUMENT_STORE`` resolves to when it is unset or empty."""
 
@@ -379,7 +389,7 @@ def _parse_record(raw: str, file: Path) -> DocumentEntry | None:
     be counted.
     """
     try:
-        return DocumentEntry.model_validate(yaml.safe_load(raw))
+        return DocumentEntry.model_validate(yaml.load(raw, Loader=RECORD_LOADER))
     except (yaml.YAMLError, ValidationError, TypeError):
         logger.warning(
             "Document record %s does not parse — treating it as a miss and leaving it "
