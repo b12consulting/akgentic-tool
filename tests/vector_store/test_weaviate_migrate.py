@@ -47,6 +47,12 @@ _SEVEN = ("ref_type", "ref_id", "text", "team_id", "scope", "path", "ordinal")
 _FILTER = ("ref_type", "ref_id", "team_id", "scope", "path")
 _PLANNING_SHAPED = ("ref_type", "ref_id", "text", "team_id")
 """A class created before ``scope`` and ``path`` existed, as the live ``Planning`` one is."""
+_ONE_OF_THE_SIGNATURE = ("ref_id", "title", "scope", "path")
+"""A class that is not this backend's: one of the three signature properties."""
+_TWO_OF_THE_SIGNATURE = ("ref_type", "ref_id", "text", "scope", "path")
+"""A class that is not this backend's either: two of the three, no ``team_id``."""
+_VECTOR = [0.123456789, 0.987654321, 0.314159265]
+"""Full precision, so a copy that rounds or truncates a vector changes it."""
 
 # ---------------------------------------------------------------------------
 # The fake cluster
@@ -274,7 +280,7 @@ def _obj(
             "path": None,
             "ordinal": None,
         },
-        vector={"default": [0.25, 0.5, 0.75]} if vector is None else vector,
+        vector={"default": list(_VECTOR)} if vector is None else vector,
     )
 
 
@@ -333,8 +339,9 @@ class TestTheStateDecidesTheStep:
 
 class TestSelection:
     def test_named_classes_are_normalised_and_kept_once_in_order(self) -> None:
-        names = ["workspace_chunks", "planning", "Workspace_chunks"]
-        assert select_classes({}, names) == ["Workspace_chunks", "Planning"]
+        """Only the first letter is upper-cased; a capital inside the name is kept."""
+        names = ["workspace_chunks", "planning", "Workspace_chunks", "knowledgeGraph"]
+        assert select_classes({}, names) == ["Workspace_chunks", "Planning", "KnowledgeGraph"]
 
     def test_a_named_class_reaches_its_copy_under_the_stored_name(
         self, capsys: pytest.CaptureFixture[str]
@@ -361,6 +368,25 @@ class TestSelection:
         assert _select(configs, None) == ["Again", "Lonely", "Older", "Pair", "Planning"]
         assert _select(configs, []) == _select(configs, None)
 
+    @pytest.mark.parametrize(
+        "names", [_ONE_OF_THE_SIGNATURE, _TWO_OF_THE_SIGNATURE], ids=["one-of", "two-of"]
+    )
+    def test_a_named_class_that_is_not_this_backends_is_left_as_it_is(
+        self, names: tuple[str, ...]
+    ) -> None:
+        """Whatever the command reports for it, it writes nothing and changes no schema."""
+        cluster = _Cluster()
+        config = _config(Tokenization.WORD, names)
+        held = [_obj("r1")]
+        cluster.add_class("Foreign", config, {"default": held})
+
+        _run(cluster, ["Foreign"])
+
+        assert cluster.writes == []
+        assert set(cluster.classes) == {"Foreign"}
+        assert cluster.classes["Foreign"].config == config
+        assert _objects(cluster, "Foreign") == {"default": {obj.uuid: obj for obj in held}}
+
     def test_a_named_copy_is_refused(self) -> None:
         with pytest.raises(MigrationError, match="copy of 'Planning'"):
             select_classes({}, ["planning__migrating"])
@@ -373,17 +399,32 @@ class TestSelection:
             (_config(Tokenization.WORD, _PLANNING_SHAPED), True),
             (_config(Tokenization.FIELD, _PLANNING_SHAPED), False),
             (_config(Tokenization.WORD, ("title", "scope", "path")), False),
+            (_config(Tokenization.WORD, _ONE_OF_THE_SIGNATURE), False),
+            (_config(Tokenization.WORD, _TWO_OF_THE_SIGNATURE), False),
         ],
-        ids=["older", "current", "planning-shaped", "planning-shaped-current", "not-this-backends"],
+        ids=[
+            "older",
+            "current",
+            "planning-shaped",
+            "planning-shaped-current",
+            "not-this-backends",
+            "one-of-the-signature",
+            "two-of-the-signature",
+        ],
     )
-    def test_a_class_warns_at_bind_exactly_when_the_command_selects_it(
+    def test_every_class_that_warns_at_bind_is_selected_by_the_command(
         self,
         config: _FakeConfig,
         expected: bool,
         caplog: pytest.LogCaptureFixture,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The bind and the command read one predicate, so they cannot disagree on a schema."""
+        """The bind and the command read one predicate, so a class that warns is selected.
+
+        On the multi-tenant schemas listed here the two agree both ways. The converse does
+        not hold in general: discovery also selects a plain class, which the bind refuses
+        without a warning and the command refuses by name.
+        """
         import akgentic.tool.vector_store.backends.weaviate as backend_module
         from akgentic.tool.vector_store.protocol import VectorStoreParam
 
@@ -562,7 +603,7 @@ class TestTheCopy:
 
         written = _objects(cluster, "Older")["default"]["uuid-r1"]
         assert set(written.properties) == {"ref_type", "ref_id", "text", "team_id"}
-        assert written.vector == {"default": [0.25, 0.5, 0.75]}
+        assert written.vector == {"default": _VECTOR}
 
     @pytest.mark.parametrize(
         "vector",
@@ -865,7 +906,7 @@ class TestDryRun:
 # ---------------------------------------------------------------------------
 
 _KEY_VARIABLE = "AKGENTIC_MIGRATE_SPEC_KEY"
-_SENTINEL = "sentinel-key-6f1d2c"
+_SENTINEL = "Zq7-sentinel-6f1d2c"
 _URL = "https://cluster.example:8443"
 
 
@@ -903,7 +944,12 @@ class TestMain:
         out, err = capsys.readouterr()
         assert keys == [ClusterKey.from_url("weaviate", _URL, _SENTINEL)] * 2
         assert "Older: migrated" in out
-        assert _SENTINEL not in out + err + caplog.text
+        printed = out + err + caplog.text
+        assert _SENTINEL not in printed
+        # nor a masked form of it: no prefix of four characters or more, no 8-character run
+        assert not [n for n in range(4, len(_SENTINEL)) if _SENTINEL[:n] in printed]
+        windows = {_SENTINEL[i : i + 8] for i in range(len(_SENTINEL) - 7)}
+        assert not [window for window in windows if window in printed]
         assert cluster.closed
 
     def test_no_key_variable_connects_unauthenticated(

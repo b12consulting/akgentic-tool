@@ -399,6 +399,36 @@ def test_an_empty_path_prefix_filters_nothing(client: weaviate.WeaviateClient) -
     assert _found(backend, name, scope="north") == ({"a"}, {"a"})
 
 
+def test_a_removal_by_scope_matches_the_whole_value(client: weaviate.WeaviateClient) -> None:
+    name = _class_name("removescope")
+    backend = _bound(client, name)
+    backend.add(
+        name, [_row("leaf", scope="acme/kind/leaf"), _row("old", scope="acme/kind/leaf-old")]
+    )
+
+    backend.remove(name, ["leaf", "old"], scope="acme/kind/leaf")
+
+    assert _found(backend, name) == ({"old"}, {"old"})
+
+
+def test_a_removal_by_path_prefix_matches_from_the_start_of_the_value(
+    client: weaviate.WeaviateClient,
+) -> None:
+    name = _class_name("removepath")
+    backend = _bound(client, name)
+    backend.add(
+        name,
+        [
+            _row("report-a", scope="north", path="reports/a.md"),
+            _row("note-b", scope="north", path="notes/reports/b.md"),
+        ],
+    )
+
+    backend.remove(name, ["report-a", "note-b"], scope="north", path_prefix="reports/")
+
+    assert _found(backend, name, scope="north") == ({"note-b"}, {"note-b"})
+
+
 def test_a_team_filter_matches_the_whole_value(client: weaviate.WeaviateClient) -> None:
     name = _class_name("team")
     team_a, team_b = _bound(client, name, "team-a"), _bound(client, name, "team-b")
@@ -458,21 +488,36 @@ def _populate(client: weaviate.WeaviateClient, name: str) -> None:
         [
             _row(
                 "a-1",
-                vector=(0.9, 0.1, 0.2),
+                vector=(0.912345678, 0.123456789, 0.234567891),
                 scope="acme/kind/leaf",
                 path="reports/a.md",
                 ordinal=2,
             ),
-            _row("a-2", vector=(0.3, 0.8, 0.1)),
+            _row("a-2", vector=(0.345678912, 0.812345679, 0.101010101)),
         ],
     )
     _bound(client, name, "team-b").add(
         name,
-        [_row("b-1", vector=(0.2, 0.4, 0.7), scope="acme/kind/leaf-old", path="notes/b.md")],
+        [
+            _row(
+                "b-1",
+                vector=(0.271828183, 0.414213562, 0.707106781),
+                scope="acme/kind/leaf-old",
+                path="notes/b.md",
+            )
+        ],
     )
     _bound(client, name, "team-a", tenant="acme").add(
         name,
-        [_row("a-3", vector=(0.5, 0.5, 0.1), scope="acme/kind/leaf", ordinal=0), _row("a-4")],
+        [
+            _row(
+                "a-3",
+                vector=(0.577215665, 0.523598776, 0.161803399),
+                scope="acme/kind/leaf",
+                ordinal=0,
+            ),
+            _row("a-4"),
+        ],
     )
 
 
