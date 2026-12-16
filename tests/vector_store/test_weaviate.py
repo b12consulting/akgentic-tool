@@ -10,9 +10,11 @@ per-call batch context). The client cache itself is specified in
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -99,6 +101,7 @@ def _make_mock_weaviate_module() -> MagicMock:
     mock_config.Configure.multi_tenancy.return_value = "multi_tenancy_config"
     mock_config.DataType.TEXT = "TEXT"
     mock_config.DataType.INT = "INT"
+    mock_config.Tokenization.FIELD = "FIELD"
     mock_config.Property = MagicMock(side_effect=lambda **kw: kw)
     mock_weaviate.classes = MagicMock()
     mock_weaviate.classes.config = mock_config
@@ -1902,9 +1905,7 @@ class TestEveryObjectHasAStableUuid:
         assert uuids == [expected, expected]
         # The team is still *stamped* — only the identity drops it, so a
         # team-scoped filter still finds the row.
-        teams = [
-            call.kwargs["properties"]["team_id"] for call in batch.add_object.call_args_list
-        ]
+        teams = [call.kwargs["properties"]["team_id"] for call in batch.add_object.call_args_list]
         assert teams == ["team-a", "team-b"]
 
     def test_the_uuid_names_the_tenant_the_object_is_written_to(self) -> None:
@@ -2062,3 +2063,269 @@ class TestKeywordSearch:
         with pytest.raises(ValueError, match="does not exist"):
             backend.keyword_search("planning", "payment", 5)
         collection.query.bm25.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Filter properties match whole values: the schema
+# ---------------------------------------------------------------------------
+
+
+def _created_properties(mock_client: MagicMock) -> dict[str, dict[str, Any]]:
+    """The ``Property`` keyword sets of the one class ``create_collection`` created, by name."""
+    properties = mock_client.collections.create.call_args.kwargs["properties"]
+    return {prop["name"]: prop for prop in properties}
+
+
+class TestFilterPropertiesAreDeclaredWithFieldTokenisation:
+    """``create_class`` is the one schema, and every filter property is ``field`` in it."""
+
+    def test_exactly_the_five_filter_properties_carry_field(self) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        from akgentic.tool.vector_store.backends.weaviate import FILTER_PROPERTIES
+
+        _scoped_backend(mock_client)
+
+        by_name = _created_properties(mock_client)
+        assert FILTER_PROPERTIES == ("ref_type", "ref_id", "team_id", "scope", "path")
+        field = {name for name, prop in by_name.items() if prop.get("tokenization") == "FIELD"}
+        assert field == set(FILTER_PROPERTIES)
+        assert {by_name[name]["data_type"] for name in FILTER_PROPERTIES} == {"TEXT"}
+
+    def test_text_and_ordinal_carry_no_tokenization(self) -> None:
+        """``text`` keeps the server default keyword search needs; ``ordinal`` is an INT."""
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        _scoped_backend(mock_client)
+
+        by_name = _created_properties(mock_client)
+        assert set(by_name) == {"ref_type", "ref_id", "team_id", "scope", "path", "text", "ordinal"}
+        assert by_name["text"] == {"name": "text", "data_type": "TEXT"}
+        assert by_name["ordinal"] == {"name": "ordinal", "data_type": "INT"}
+
+    def test_create_collection_creates_through_create_class(self) -> None:
+        """The class a bind creates and the one ``create_class`` creates are the same call."""
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        from akgentic.tool.vector_store.backends.weaviate import create_class
+
+        _scoped_backend(mock_client)
+        create_class(mock_client, "col2")
+
+        by_bind, by_create_class = mock_client.collections.create.call_args_list
+        assert by_create_class.args == ()
+        assert by_create_class.kwargs == {**by_bind.kwargs, "name": "col2"}
+        assert by_create_class.kwargs["vector_config"] == "self_provided_vectors"
+        assert by_create_class.kwargs["multi_tenancy_config"] == "multi_tenancy_config"
+
+
+# ---------------------------------------------------------------------------
+# Filter properties match whole values: a class created by an older version
+# ---------------------------------------------------------------------------
+
+_WEAVIATE_LOGGER = "akgentic.tool.vector_store.backends.weaviate"
+
+
+@dataclass(frozen=True)
+class _DeclaredProperty:
+    """One property as a class config reads it back: a name and its tokenization."""
+
+    name: str
+    tokenization: str | None
+
+
+@dataclass(frozen=True)
+class _Declared:
+    """A class config reduced to what ``outdated_filter_properties`` reads."""
+
+    properties: list[_DeclaredProperty]
+
+
+def _schema(**tokenization: str | None) -> list[_DeclaredProperty]:
+    """The declared properties, each name mapped to its tokenization."""
+    return [_DeclaredProperty(name, value) for name, value in tokenization.items()]
+
+
+_OLDER_SCHEMA = _schema(
+    ref_type="WORD",
+    ref_id="WORD",
+    text="WORD",
+    team_id="WORD",
+    scope="WORD",
+    path="WORD",
+    ordinal=None,
+)
+_CURRENT_SCHEMA = _schema(
+    ref_type="FIELD",
+    ref_id="FIELD",
+    team_id="FIELD",
+    scope="FIELD",
+    path="FIELD",
+    text="WORD",
+    ordinal=None,
+)
+_PLANNING_SHAPED_SCHEMA = _schema(ref_type="WORD", ref_id="WORD", text="WORD", team_id="WORD")
+_FOREIGN_SCHEMA = _schema(title="WORD", scope="WORD", path="WORD")
+
+
+def _declare(mock_client: MagicMock, properties: list[_DeclaredProperty]) -> None:
+    """Give the existing class's config *properties*."""
+    config = mock_client.collections.get.return_value.config.get.return_value
+    config.properties = properties
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Every WARNING the backend module logged, as its formatted message."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _WEAVIATE_LOGGER and record.levelno == logging.WARNING
+    ]
+
+
+class TestOutdatedFilterProperties:
+    """The one rule the bind warning and the migration command share."""
+
+    @pytest.mark.parametrize(
+        ("properties", "expected"),
+        [
+            (_OLDER_SCHEMA, ("ref_type", "ref_id", "team_id", "scope", "path")),
+            (_CURRENT_SCHEMA, ()),
+            (_PLANNING_SHAPED_SCHEMA, ("ref_type", "ref_id", "team_id")),
+            (
+                _schema(ref_type="FIELD", ref_id="FIELD", team_id="FIELD", scope="WORD"),
+                ("scope",),
+            ),
+            (_FOREIGN_SCHEMA, ()),
+        ],
+        ids=["older", "current", "planning-shaped", "one-property", "not-this-backends"],
+    )
+    def test_it_names_each_declared_filter_property_not_on_field(
+        self, properties: list[_DeclaredProperty], expected: tuple[str, ...]
+    ) -> None:
+        """A name the class does not declare is not reported, and order is the tuple's."""
+        _install_mock_weaviate()
+
+        from akgentic.tool.vector_store.backends.weaviate import outdated_filter_properties
+
+        assert outdated_filter_properties(_Declared(properties)) == expected  # type: ignore[arg-type]
+
+
+class TestAnOlderClassWarnsAtBind:
+    """One WARNING per class per process, naming the command; the bind goes on."""
+
+    def test_two_backends_binding_one_older_class_warn_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        from akgentic.tool.vector_store.backends.weaviate import MIGRATE_COMMAND
+
+        _bind(mock_client, tenant=None, team_id="team-a")
+        _bind(mock_client, tenant="acme", team_id="team-b")
+
+        assert MIGRATE_COMMAND == "python -m akgentic.tool.vector_store.backends.weaviate_migrate"
+        assert _warnings(caplog) == [
+            "Weaviate class 'col1' was created by an older version of this backend. "
+            f"Migrate it with: {MIGRATE_COMMAND} --url <cluster-url> --collection col1"
+        ]
+
+    def test_each_older_class_warns_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        backend = _backend_with(mock_client, "col1", "col2", "col1")
+
+        warned = _warnings(caplog)
+        assert len(warned) == 2
+        assert "'col1'" in warned[0]
+        assert "'col2'" in warned[1]
+        assert set(backend._collection_handles) == {"col1", "col2"}
+
+    def test_a_class_whose_filter_properties_are_field_binds_silently(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _CURRENT_SCHEMA)
+
+        _bind(mock_client, tenant="acme", team_id="team-a")
+
+        assert _warnings(caplog) == []
+
+    def test_an_older_class_still_binds(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, mock_collection = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+        batch = _wire_batch(mock_collection)
+
+        backend = _bind(mock_client, tenant="acme", team_id="team-a")
+        backend.add("col1", [_make_entry(ref_id="r1")])
+
+        assert len(_warnings(caplog)) == 1
+        mock_collection.tenants.create.assert_called_once_with(["Tenant(acme)"])
+        assert backend._collection_handles["col1"] is mock_collection
+        assert backend._collection_tenants["col1"] == "acme"
+        batch.add_object.assert_called_once()
+
+    def test_each_bind_reads_the_config_once(self) -> None:
+        mock_client, mock_collection = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        _bind(mock_client, tenant=None, team_id="team-a")
+        assert mock_collection.config.get.call_count == 1
+        _bind(mock_client, tenant=None, team_id="team-b")
+        assert mock_collection.config.get.call_count == 2
+
+    def test_a_plain_older_class_is_refused_before_it_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=False)
+        _declare(mock_client, _OLDER_SCHEMA)
+        backend, param = _backend_and_param(mock_client, tenant=None)
+
+        with pytest.raises(ValueError, match="plain"):
+            backend.create_collection("col1", param)
+
+        assert _warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# Every query runs on the tenant handle the bind cached
+# ---------------------------------------------------------------------------
+
+
+class TestQueriesRunOnTheTenantHandle:
+    """A tenant handle distinct from the base, so a query on the wrong one is visible."""
+
+    @pytest.mark.parametrize("existing", [True, False], ids=["existing-class", "new-class"])
+    def test_search_keyword_search_and_remove_use_the_tenant_handle(self, existing: bool) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = existing
+        base = MagicMock(name="base")
+        tenant_handle = MagicMock(name="tenant-handle")
+        base.with_tenant.return_value = tenant_handle
+        base.config.get.return_value.multi_tenancy_config.enabled = True
+        tenant_handle.query.near_vector.return_value = MagicMock(objects=[])
+        tenant_handle.query.bm25.return_value = MagicMock(objects=[])
+        mock_client.collections.get.return_value = base
+
+        backend = _bind(mock_client, tenant="acme", team_id="team-42")
+        backend.search("col1", [0.1, 0.2], top_k=5)
+        backend.keyword_search("col1", "payment", 5)
+        backend.remove("col1", ["r1"])
+
+        base.with_tenant.assert_called_once_with("acme")
+        tenant_handle.query.near_vector.assert_called_once()
+        tenant_handle.query.bm25.assert_called_once()
+        tenant_handle.data.delete_many.assert_called_once()
+        base.query.near_vector.assert_not_called()
+        base.query.bm25.assert_not_called()
+        base.data.delete_many.assert_not_called()

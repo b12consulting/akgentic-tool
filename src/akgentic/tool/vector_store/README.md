@@ -576,6 +576,53 @@ hand-built backends.
 `SearchHit` still does not expose `team_id`; the boundary is applied in the query, not reported in
 the result.
 
+### Filter properties match whole values
+
+Every class this backend creates declares its five filter properties (`ref_type`, `ref_id`,
+`team_id`, `scope` and `path`) with field tokenisation. A filter on any of them matches the whole
+stored value, and `path_prefix` matches from the start of the value, in `search` and
+`keyword_search` alike. `text` keeps the server's default, which BM25 needs, and `ordinal` is an
+`INT`. The schema is declared in one place, `create_class` in `backends/weaviate.py`, and no class
+is created anywhere else.
+
+Weaviate fixes a property's tokenisation when the property is created. **A class created by an
+older version of this backend** still binds and still answers. At bind it logs one warning per class
+per process, naming the command that rebuilds it:
+
+```bash
+python -m akgentic.tool.vector_store.backends.weaviate_migrate --url <cluster-url> --collection <Class>
+```
+
+The command rebuilds a class in place, keeping every object id, property and vector, so the result
+is indistinguishable from a class the backend creates. **It never re-embeds**: every vector is read
+back from the cluster and written unchanged, and an object read back without a vector stops the
+command before the class is deleted.
+
+**To run it:**
+
+1. **Stop every team on the cluster.** The command does not detect writers, and a write made while
+   it runs is lost.
+2. **Run it with `--dry-run`.** It prints, per class, the step it would take, and each tenant it
+   would read with that tenant's status and object count. It changes nothing.
+3. **Run it** without `--dry-run`.
+
+| Option | Meaning |
+|---|---|
+| `--url` | The cluster URL. Required. |
+| `--api-key-env VAR` | The environment variable holding the API key; omit it for an unauthenticated cluster. No option takes the key itself, and the key is never printed. |
+| `--collection NAME` | A class to migrate, in any case (`planning` names `Planning`); repeat it for several. Without it: every class that warns at bind, plus every class a stopped run left a copy of. |
+| `--dry-run` | Report what a run would do, and change nothing. |
+
+- **Inactive tenants are refused by name.** Every tenant of the class the command reads must be
+  `ACTIVE` before anything is written; the command never activates one. Activate the tenants it
+  names and run it again.
+- **It is resumable.** Each class is rebuilt through a copy, `<Class>__migrating`, and the state of
+  the class and of its copy decides the next step. After any failure, fix the cause and run the
+  same command again.
+- **It stops at the first class that fails**, keeps that class's copy, and exits `1`. Classes
+  already rebuilt stay rebuilt, and later ones are left untouched. A class that is up to date is
+  not written to.
+
 ---
 
 ## Configuration

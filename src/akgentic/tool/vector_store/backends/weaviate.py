@@ -8,6 +8,7 @@ Vectors are provided externally (no Weaviate-side vectoriser).
 from __future__ import annotations
 
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Final
 
 from akgentic.tool.vector_store.client import ClusterKey, get_client
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     import weaviate
     import weaviate.collections
     from weaviate.collections.classes.filters import FilterReturn
+    from weaviate.outputs.config import CollectionConfig
 
     from akgentic.tool.vector_store.vector import VectorEntry
 
@@ -155,6 +157,112 @@ ORDINAL_PROPERTY: str = "ordinal"
 
 Returned on a hit for ordering reassembly; never filtered on. Stamped only when set."""
 
+FILTER_PROPERTIES: Final[tuple[str, ...]] = (
+    "ref_type",
+    "ref_id",
+    TEAM_ID_PROPERTY,
+    SCOPE_PROPERTY,
+    PATH_PROPERTY,
+)
+"""Every property a query filters on, each declared with field tokenisation so that a filter
+on it matches whole values.
+
+The one list the schema (:func:`create_class`), the bind check
+(:func:`outdated_filter_properties`) and the migration command all read."""
+
+_SIGNATURE_PROPERTIES: Final[tuple[str, ...]] = ("ref_type", "ref_id", TEAM_ID_PROPERTY)
+"""The properties every class this backend writes to declares.
+
+A class missing one of them is not this backend's, and the bind check and the migration
+command leave it alone."""
+
+MIGRATE_COMMAND: Final[str] = "python -m akgentic.tool.vector_store.backends.weaviate_migrate"
+"""The command that rebuilds a class created by an older version of this backend."""
+
+_OUTDATED_CLASS_WARNING: Final[str] = (
+    "Weaviate class '%s' was created by an older version of this backend. "
+    "Migrate it with: %s --url <cluster-url> --collection %s"
+)
+
+_warned_classes: set[str] = set()
+"""The classes this process has already logged :data:`_OUTDATED_CLASS_WARNING` for."""
+
+_warned_classes_lock = threading.Lock()
+
+
+def create_class(client: weaviate.WeaviateClient, name: str) -> None:
+    """Create the multi-tenant class *name* with this backend's schema.
+
+    **The only place a class schema is declared.** :meth:`WeaviateBackend.create_collection`
+    creates through it and so does the migration command, so a class rebuilt by the
+    command and one created by a bind cannot differ.
+
+    Every name in :data:`FILTER_PROPERTIES` is ``TEXT`` declared with field tokenisation;
+    ``text`` keeps the server default, which keyword search needs; ``ordinal`` is an
+    ``INT``. The class carries one self-provided named vector, ``default``, and is
+    multi-tenant. No tenant is created.
+
+    Args:
+        client: The connected client.
+        name: The class to create.
+    """
+    from weaviate.classes.config import Configure, DataType, Property, Tokenization
+
+    client.collections.create(
+        name=name,
+        vector_config=Configure.Vectors.self_provided(),
+        properties=[
+            *(
+                Property(name=prop, data_type=DataType.TEXT, tokenization=Tokenization.FIELD)
+                for prop in FILTER_PROPERTIES
+            ),
+            Property(name="text", data_type=DataType.TEXT),
+            Property(name=ORDINAL_PROPERTY, data_type=DataType.INT),
+        ],
+        multi_tenancy_config=Configure.multi_tenancy(enabled=True),
+    )
+
+
+def outdated_filter_properties(config: CollectionConfig) -> tuple[str, ...]:
+    """The :data:`FILTER_PROPERTIES` a class declares without field tokenisation.
+
+    **The one rule the bind warning and the migration command's selection share**, so a
+    class that warns at bind is a class the command selects. A name the class does not
+    declare is not reported, so a class created before ``scope`` and ``path`` existed
+    reports the filter properties it has. A class that is not this backend's (see
+    :data:`_SIGNATURE_PROPERTIES`) reports nothing.
+
+    Args:
+        config: The class config, as ``collection.config.get()`` returns it.
+
+    Returns:
+        The names, in :data:`FILTER_PROPERTIES` order; empty when there is nothing to
+        migrate.
+    """
+    from weaviate.classes.config import Tokenization
+
+    declared = {prop.name: prop.tokenization for prop in config.properties}
+    if not all(name in declared for name in _SIGNATURE_PROPERTIES):
+        return ()
+    return tuple(
+        name
+        for name in FILTER_PROPERTIES
+        if name in declared and declared[name] != Tokenization.FIELD
+    )
+
+
+def _warn_outdated_once(name: str) -> None:
+    """Log the migration WARNING for class *name*, once per process.
+
+    Every backend in a process binds the same class names, so without the set each team's
+    bind would repeat the line.
+    """
+    with _warned_classes_lock:
+        if name in _warned_classes:
+            return
+        _warned_classes.add(name)
+    logger.warning(_OUTDATED_CLASS_WARNING, name, MIGRATE_COMMAND, name)
+
 
 def _optional_str(value: object) -> str | None:
     """Return *value* as a string, or ``None`` when the property is absent.
@@ -245,7 +353,7 @@ class WeaviateBackend:
         """Bind a named Weaviate collection under the card's tenant, creating it if absent.
 
         The tenant is ``config.tenant``, or :data:`DEFAULT_TENANT` when the card
-        names none. A new class is created multi-tenant and the tenant is
+        names none. A new class is created by :func:`create_class` and the tenant is
         provisioned. An existing multi-tenant class is bound under the tenant,
         which is provisioned if absent. An existing plain class is refused; see
         :meth:`_bind_existing`.
@@ -266,27 +374,13 @@ class WeaviateBackend:
             ValueError: When the class already exists and is plain (not
                 multi-tenant). The collection is then left unbound.
         """
-        from weaviate.classes.config import Configure, DataType, Property
         from weaviate.classes.tenants import Tenant
 
         tenant = config.tenant or DEFAULT_TENANT
         if self._client.collections.exists(name):
             base = self._bind_existing(name, tenant)
         else:
-            self._client.collections.create(
-                name=name,
-                vector_config=Configure.Vectors.self_provided(),
-                properties=[
-                    Property(name="ref_type", data_type=DataType.TEXT),
-                    Property(name="ref_id", data_type=DataType.TEXT),
-                    Property(name="text", data_type=DataType.TEXT),
-                    Property(name=TEAM_ID_PROPERTY, data_type=DataType.TEXT),
-                    Property(name=SCOPE_PROPERTY, data_type=DataType.TEXT),
-                    Property(name=PATH_PROPERTY, data_type=DataType.TEXT),
-                    Property(name=ORDINAL_PROPERTY, data_type=DataType.INT),
-                ],
-                multi_tenancy_config=Configure.multi_tenancy(enabled=True),
-            )
+            create_class(self._client, name)
             base = self._client.collections.get(name)
             base.tenants.create([Tenant(name=tenant)])
 
@@ -303,6 +397,11 @@ class WeaviateBackend:
         multi-tenant class *tenant* is provisioned; a failure there means it
         already exists, and is logged at DEBUG.
 
+        A class created by an older version of this backend (see
+        :func:`outdated_filter_properties`) logs one WARNING per class per process,
+        naming :data:`MIGRATE_COMMAND`, and then binds as any other: it is never
+        refused for it. The same config read serves both checks.
+
         Args:
             name: The existing class.
             tenant: The tenant to bind under.
@@ -316,7 +415,8 @@ class WeaviateBackend:
         from weaviate.classes.tenants import Tenant
 
         base = self._client.collections.get(name)
-        if not base.config.get().multi_tenancy_config.enabled:
+        class_config = base.config.get()
+        if not class_config.multi_tenancy_config.enabled:
             msg = (
                 f"Weaviate class '{name}' already exists and is plain (not "
                 "multi-tenant), and this backend binds only multi-tenant classes. "
@@ -325,6 +425,8 @@ class WeaviateBackend:
                 "re-embed."
             )
             raise ValueError(msg)
+        if outdated_filter_properties(class_config):
+            _warn_outdated_once(name)
         try:
             base.tenants.create([Tenant(name=tenant)])
         except Exception:  # noqa: BLE001
