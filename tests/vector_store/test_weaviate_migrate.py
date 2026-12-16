@@ -123,6 +123,8 @@ class _Cluster:
         self.skew_on_create: dict[str, int] = {}
         self.rejecting: set[str] = set()
         self.refusing_create: set[str] = set()
+        self.failing_tenant_reads: set[str] = set()
+        self.failing_list = False
         self.closed = False
         self.collections = _FakeCollections(self)
 
@@ -151,6 +153,8 @@ class _FakeCollections:
 
     def list_all(self, simple: bool = True) -> dict[str, _FakeConfig]:
         assert simple is False, "selection needs each class's properties"
+        if self._cluster.failing_list:
+            raise WeaviateBaseError("the cluster did not answer the schema read")
         return {name: cls.config for name, cls in self._cluster.classes.items()}
 
     def get(self, name: str) -> _FakeHandle:
@@ -182,6 +186,8 @@ class _FakeTenants:
         self._name = name
 
     def get(self) -> dict[str, _FakeTenant]:
+        if self._name in self._cluster.failing_tenant_reads:
+            raise WeaviateBaseError(f"the cluster did not answer the tenant read of {self._name}")
         cls = self._cluster.classes[self._name]
         return {tenant: _FakeTenant(status) for tenant, status in cls.tenants.items()}
 
@@ -464,6 +470,37 @@ class TestRefusals:
         assert _run(cluster, ["First", "Second"]) == 1
         assert cluster.writes == []
 
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+    def test_a_cluster_error_while_planning_stops_naming_the_class_and_writes_nothing(
+        self, dry_run: bool, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Planned in order, so the class before the failing one is planned and still untouched."""
+        cluster = _Cluster()
+        cluster.add_class("Alpha", _OLDER, {"default": [_obj("r1")]})
+        cluster.add_class("Bravo", _OLDER, {"default": [_obj("r2")]})
+        cluster.failing_tenant_reads.add("Bravo")
+
+        assert _run(cluster, ["Alpha", "Bravo"], dry_run=dry_run) == 1
+
+        err = capsys.readouterr().err
+        assert "Stopped at class 'Bravo' while planning" in err
+        assert "the cluster did not answer the tenant read of Bravo" in err
+        assert cluster.writes == []
+
+    def test_a_cluster_error_reading_the_classes_stops_and_writes_nothing(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = _Cluster()
+        cluster.add_class("Older", _OLDER, {"default": [_obj("r1")]})
+        cluster.failing_list = True
+
+        assert _run(cluster, None) == 1
+
+        err = capsys.readouterr().err
+        assert "Stopped while reading the classes on the cluster" in err
+        assert "the cluster did not answer the schema read" in err
+        assert cluster.writes == []
+
     def test_nothing_selected_needs_no_migration(self, capsys: pytest.CaptureFixture[str]) -> None:
         cluster = _Cluster()
         cluster.add_class("Current", _CURRENT, {"default": [_obj("r1")]})
@@ -726,6 +763,31 @@ class TestResumableAndIdempotent:
         assert _run(cluster, ["Older", "Later"]) == 0
         assert set(cluster.classes) == {"Older", "Later"}
         assert _objects(cluster, "Older") == written
+
+    @pytest.mark.parametrize(
+        ("held", "refused"),
+        [
+            ({"Older": _OLDER}, "Older__migrating"),
+            ({"Older": _OLDER, "Older__migrating": _CURRENT}, "Older__migrating"),
+        ],
+        ids=["migrate", "restart"],
+    )
+    def test_a_stop_with_no_copy_left_does_not_say_one_is_kept(
+        self, held: dict[str, _FakeConfig], refused: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The copy is never created, or a restart dropped it before its create was refused."""
+        cluster = _Cluster()
+        for name, config in held.items():
+            cluster.add_class(name, config, {"default": [_obj("r1")]})
+        cluster.refusing_create.add(refused)
+
+        assert _run(cluster, ["Older"]) == 1
+
+        err = capsys.readouterr().err
+        assert f"the cluster refused to create {refused}" in err
+        assert "is kept" not in err
+        assert "Fix the cause and run the command again." in err
+        assert set(cluster.classes) == {"Older"}
 
     def test_a_copy_beside_an_up_to_date_class_is_copied_back_without_a_delete(self) -> None:
         cluster = _Cluster()

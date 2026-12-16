@@ -26,11 +26,11 @@ the command; while the class is being copied out, that is before the class is de
 3. delete ``X__migrating``.
 
 **A refusal** (a named class that does not exist, a class that is not multi-tenant, a tenant that
-is not active, of ``X`` or of the copy a restart reads) is found before anything is written.
-**A stop** (a count that does not match, a rejected write, an object with no vector, a copy
-holding an object its class does not hold, an error the cluster returns) ends the run at that
-class and keeps ``X__migrating``; classes already migrated stay migrated, and later ones are left
-untouched.
+is not active, of ``X`` or of the copy a restart reads) is found before anything is written, and
+so is an error the cluster returns while the classes are read. **A stop** (a count that does not
+match, a rejected write, an object with no vector, a copy holding an object its class does not
+hold, an error the cluster returns) ends the run at that class and keeps ``X__migrating`` when
+there is one; classes already migrated stay migrated, and later ones are left untouched.
 """
 
 from __future__ import annotations
@@ -262,12 +262,19 @@ class _Migration:
 
     Holds the class handles it fetched: every ``collections.get`` builds a ``Collection``
     whose batch thread pool is never shut down, so each class handle is fetched once, and
-    each tenant handle once per tenant per step.
+    each tenant handle once per tenant per step. Also holds the classes that exist, read
+    when planning and kept current by each create and delete, so a stop names a copy as
+    kept only when there is one.
     """
 
     def __init__(self, client: weaviate.WeaviateClient) -> None:
         self._client = client
         self._handles: dict[str, weaviate.collections.Collection] = {}
+        self._existing: set[str] = set()
+
+    def holds(self, name: str) -> bool:
+        """Whether class *name* exists, as this run last read or left it."""
+        return name in self._existing
 
     def _handle(self, name: str) -> weaviate.collections.Collection:
         """The base handle of class *name*, fetched once."""
@@ -292,13 +299,26 @@ class _Migration:
             One plan per selected class, in selection order.
 
         Raises:
-            MigrationError: On a named class that exists under neither name, or a class
-                that is not multi-tenant.
+            MigrationError: On a named class that exists under neither name, a class that
+                is not multi-tenant, or an error the cluster returns while the classes are
+                read; the message names the class being planned. Nothing is written then.
         """
-        configs = self._client.collections.list_all(simple=False)
-        return [
-            self._plan_class(name, configs, count=count) for name in select_classes(configs, names)
-        ]
+        from weaviate.exceptions import WeaviateBaseError
+
+        try:
+            configs = self._client.collections.list_all(simple=False)
+        except WeaviateBaseError as error:
+            msg = f"Stopped while reading the classes on the cluster: {error}. Nothing was written."
+            raise MigrationError(msg) from error
+        self._existing = set(configs)
+        plans: list[ClassPlan] = []
+        for name in select_classes(configs, names):
+            try:
+                plans.append(self._plan_class(name, configs, count=count))
+            except WeaviateBaseError as error:
+                msg = f"Stopped at class '{name}' while planning: {error}. Nothing was written."
+                raise MigrationError(msg) from error
+        return plans
 
     def _plan_class(
         self, name: str, configs: Mapping[str, CollectionConfig], *, count: bool
@@ -404,10 +424,12 @@ class _Migration:
 
     def _create(self, name: str) -> None:
         create_class(self._client, name)
+        self._existing.add(name)
         _say(f"{name}: created")
 
     def _delete(self, name: str) -> None:
         self._client.collections.delete(name)
+        self._existing.discard(name)
         self._handles.pop(name, None)
         _say(f"{name}: deleted")
 
@@ -493,7 +515,8 @@ def _execute_all(run: _Migration, plans: list[ClassPlan]) -> int:
     """Execute every plan in order, stopping at the first class that fails.
 
     A stop of the command's own and an error the cluster returns end the run alike: the class
-    is named with the reason, and no later step or class runs.
+    is named with the reason, and no later step or class runs. The copy is said to be kept
+    only when it exists.
     """
     from weaviate.exceptions import WeaviateBaseError
 
@@ -502,7 +525,9 @@ def _execute_all(run: _Migration, plans: list[ClassPlan]) -> int:
             run.execute(plan)
         except (MigrationError, WeaviateBaseError) as stop:
             _complain(f"Stopped at class '{plan.name}': {stop}")
-            _complain(f"'{copy_name(plan.name)}' is kept. Fix the cause and run the command again.")
+            copy = copy_name(plan.name)
+            kept = f"'{copy}' is kept. " if run.holds(copy) else ""
+            _complain(f"{kept}Fix the cause and run the command again.")
             return 1
     return 0
 
@@ -512,9 +537,9 @@ def migrate(
 ) -> int:
     """Migrate *collections*, or every class that needs it when none is named.
 
-    Every class is planned, and every refusal found, before anything is written. A dry run
-    stops there: it prints each class's action and each tenant it would read, and writes
-    nothing.
+    Every class is planned, and every refusal found, before anything is written; an error the
+    cluster returns while planning stops the run there too, naming the class. A dry run stops
+    there: it prints each class's action and each tenant it would read, and writes nothing.
 
     Args:
         client: A connected client; the caller owns it and closes it.
