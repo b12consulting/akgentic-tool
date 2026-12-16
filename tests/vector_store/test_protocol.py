@@ -778,3 +778,38 @@ class TestEveryBackendRefusesEdgeWhitespace:
         self, subject: _Subject, method: str, prefix: str
     ) -> None:
         _QUERIES[method](subject.store, _SCOPE, prefix)  # does not raise
+
+
+@pytest.fixture(params=["inmemory", "local"])
+def held(request: pytest.FixtureRequest, tmp_path: Path) -> VectorStoreService:
+    """A backend that holds its rows in this process, with one row with a path, one without."""
+    store = _BUILDERS[request.param](tmp_path).store
+    store.create_collection(_SHARED, VectorStoreParam(dimension=2))
+    bare = VectorEntry(
+        ref_type="chunk", ref_id="bare", text="alpha", vector=[1.0, 0.0], scope=_SCOPE
+    )
+    store.add(_SHARED, [bare, _entry("c1", _SCOPE)])
+    return store
+
+
+class TestAnEmptyPathPrefixFiltersNothing:
+    """``path_prefix=""`` matches every row, one without a ``path`` included.
+
+    The cluster backends are pinned on what they send, in their own modules.
+    """
+
+    def test_search_returns_a_row_without_a_path(self, held: VectorStoreService) -> None:
+        hits = held.search(_SHARED, [1.0, 0.0], 5, scope=_SCOPE, path_prefix="").hits
+
+        assert sorted(hit.ref_id for hit in hits) == ["bare", "c1"]
+
+    def test_keyword_search_returns_a_row_without_a_path(self, held: VectorStoreService) -> None:
+        hits = held.keyword_search(_SHARED, "alpha", 5, scope=_SCOPE, path_prefix="").hits
+
+        assert sorted(hit.ref_id for hit in hits) == ["bare", "c1"]
+
+    def test_remove_removes_a_row_without_a_path(self, held: VectorStoreService) -> None:
+        held.remove(_SHARED, ["bare"], scope=_SCOPE, path_prefix="")
+
+        hits = held.search(_SHARED, [1.0, 0.0], 5, scope=_SCOPE).hits
+        assert [hit.ref_id for hit in hits] == ["c1"]

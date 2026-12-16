@@ -1348,6 +1348,21 @@ class TestScopeAndPathPredicatesReachTheCluster:
             ("scope", "equal", "ws-1"),
         ]
 
+    def test_an_empty_path_prefix_sends_the_legs_no_prefix_sends(self) -> None:
+        """``""`` filters nothing, so a row without a ``path`` is still matched."""
+        backend, mock_collection = self._empty_search_backend()
+
+        backend.search("col1", [0.1, 0.2], top_k=5, scope="ws-1", path_prefix="")
+        backend.search("col1", [0.1, 0.2], top_k=5, scope="ws-1")
+        backend.remove("col1", ["r1"], scope="ws-1", path_prefix="")
+        backend.remove("col1", ["r1"], scope="ws-1")
+
+        searched = [c[1]["filters"] for c in mock_collection.query.near_vector.call_args_list]
+        removed = [c[1]["where"] for c in mock_collection.data.delete_many.call_args_list]
+        no_prefix = [("team_id", "equal", "team-42"), ("scope", "equal", "ws-1")]
+        assert _legs(searched[0]) == _legs(searched[1]) == no_prefix
+        assert _legs(removed[0]) == _legs(removed[1])
+
     def test_remove_without_predicates_is_unchanged(self) -> None:
         """The existing two-leg removal is exactly what it was."""
         _mock_weaviate, mock_client = _install_mock_weaviate()

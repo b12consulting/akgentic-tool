@@ -388,6 +388,17 @@ def test_a_path_prefix_matches_from_the_start_of_the_value(client: weaviate.Weav
     assert _found(backend, name, scope="north", path_prefix="reports/") == ({"a"}, {"a"})
 
 
+def test_an_empty_path_prefix_filters_nothing(client: weaviate.WeaviateClient) -> None:
+    name = _class_name("emptyprefix")
+    backend = _bound(client, name)
+    backend.add(name, [_row("bare", scope="north"), _row("a", scope="north", path="a.md")])
+
+    assert _found(backend, name, scope="north", path_prefix="") == ({"bare", "a"}, {"bare", "a"})
+
+    backend.remove(name, ["bare"], scope="north", path_prefix="")
+    assert _found(backend, name, scope="north") == ({"a"}, {"a"})
+
+
 def test_a_team_filter_matches_the_whole_value(client: weaviate.WeaviateClient) -> None:
     name = _class_name("team")
     team_a, team_b = _bound(client, name, "team-a"), _bound(client, name, "team-b")

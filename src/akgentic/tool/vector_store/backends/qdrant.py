@@ -118,8 +118,12 @@ def _path_starts_with(payload: Mapping[str, object], path_prefix: str) -> bool:
     """Whether a stored point's ``path`` starts with *path_prefix* — the client-side leg.
 
     Qdrant has no native prefix operator, so every read that takes a
-    ``path_prefix`` applies it here, to the payload it got back.
+    ``path_prefix`` applies it here, to the payload it got back. An empty prefix
+    filters nothing, so a point without a ``path`` matches it too, as it does on
+    every other backend.
     """
+    if not path_prefix:
+        return True
     path = payload.get(PATH_PAYLOAD)
     return isinstance(path, str) and path.startswith(path_prefix)
 

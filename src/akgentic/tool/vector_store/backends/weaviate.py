@@ -811,7 +811,9 @@ class WeaviateBackend:
         never instead of it — a scoped query is still a team's query, and no
         argument can widen it past its own team. A predicate left at ``None``
         contributes no leg, so the default there is exactly the team filter this
-        backend has always applied.
+        backend has always applied. An empty ``path_prefix`` contributes none
+        either: it filters nothing, so an object without a ``path`` still matches,
+        as it does on every other backend.
 
         On a collection listed in
         :data:`~akgentic.tool.vector_store.protocol.SHARED_COLLECTIONS` the team leg
@@ -827,7 +829,8 @@ class WeaviateBackend:
             collection: The collection being queried, which decides whether the
                 team leg is part of the predicate.
             scope: Restrict to objects carrying this ``scope``, or ``None``.
-            path_prefix: Restrict to objects whose ``path`` starts with this, or ``None``.
+            path_prefix: Restrict to objects whose ``path`` starts with this.
+                ``None`` and ``""`` add no leg.
 
         Returns:
             The conjunction of every applicable predicate.
@@ -847,7 +850,7 @@ class WeaviateBackend:
             legs.append(self._team_filter())
         if scope is not None:
             legs.append(Filter.by_property(SCOPE_PROPERTY).equal(scope))
-        if path_prefix is not None:
+        if path_prefix:
             # ``check_path_prefix`` has already refused ``*`` and ``?`` for this reason:
             # both are wildcards in Weaviate's ``Like`` operator, and the v4 filter API
             # offers no escape, so a literal one in a prefix would widen the match here
