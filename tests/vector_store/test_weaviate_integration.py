@@ -682,7 +682,7 @@ def test_a_partial_copy_beside_an_older_class_is_redone(client: weaviate.Weaviat
     assert _schema(client, name) == _fresh_schema(client)
 
 
-def test_a_copy_holding_more_than_its_older_class_is_kept(
+def test_a_copy_holding_more_objects_its_older_class_lacks_is_kept(
     client: weaviate.WeaviateClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Only a copy that holds part of the class is dropped; this one is kept, as is the class."""
@@ -699,6 +699,26 @@ def test_a_copy_holding_more_than_its_older_class_is_kept(
 
     assert "not a partial copy" in capsys.readouterr().err
     assert (_schema(client, name), _snapshot(client, name), _snapshot(client, copy)) == before
+
+
+def test_a_copy_holding_fewer_objects_its_older_class_lacks_is_kept(
+    client: weaviate.WeaviateClient, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fewer objects is no proof of a partial copy: these two are not the class's."""
+    from akgentic.tool.vector_store.backends.weaviate_migrate import migrate
+
+    name = _class_name("fewer")
+    copy = f"{name}__migrating"
+    _create_older_named_shape(client, name)
+    _bound(client, name).add(name, [_row("a"), _row("b"), _row("c")])
+    _bound(client, copy).add(copy, [_row("d"), _row("e")])
+    before = _schema(client, name), _snapshot(client, name), _snapshot(client, copy)
+
+    assert migrate(client, [name], dry_run=False) == 1
+
+    assert "not a partial copy" in capsys.readouterr().err
+    assert (_schema(client, name), _snapshot(client, name), _snapshot(client, copy)) == before
+    assert {len(objects) for objects in _snapshot(client, copy).values()} == {2}
 
 
 def test_a_class_that_is_up_to_date_is_left_as_it_is(

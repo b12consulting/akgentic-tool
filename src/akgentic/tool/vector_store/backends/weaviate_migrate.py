@@ -26,10 +26,11 @@ the command; while the class is being copied out, that is before the class is de
 3. delete ``X__migrating``.
 
 **A refusal** (a named class that does not exist, a class that is not multi-tenant, a tenant that
-is not active) is found before anything is written. **A stop** (a count that does not match, a
-rejected write, an object with no vector, a copy that holds more than its class, an error the
-cluster returns) ends the run at that class and keeps ``X__migrating``; classes already
-migrated stay migrated, and later ones are left untouched.
+is not active, of ``X`` or of the copy a restart reads) is found before anything is written.
+**A stop** (a count that does not match, a rejected write, an object with no vector, a copy
+holding an object its class does not hold, an error the cluster returns) ends the run at that
+class and keeps ``X__migrating``; classes already migrated stay migrated, and later ones are left
+untouched.
 """
 
 from __future__ import annotations
@@ -119,20 +120,25 @@ class ClassPlan(BaseModel):
         source: The class the copy reads (``X``, or ``X__migrating`` when resuming); ``None``
             when nothing is copied.
         tenants: Every tenant of *source*.
+        copy_tenants: Every tenant of ``X__migrating`` when a restart reads its ids before
+            dropping it; empty for every other action.
     """
 
     name: str
     action: Action
     source: str | None = None
     tenants: list[TenantReport] = Field(default_factory=list)
+    copy_tenants: list[TenantReport] = Field(default_factory=list)
 
     @property
     def refusals(self) -> list[str]:
-        """One line per tenant of the source that is not active; empty when the copy may run."""
+        """One line per tenant the run reads that is not active; empty when the run may go on."""
+        read = ((self.source, self.tenants), (copy_name(self.name), self.copy_tenants))
         return [
-            f"Class '{self.source}': tenant '{tenant.name}' is {tenant.status}. "
+            f"Class '{name}': tenant '{tenant.name}' is {tenant.status}. "
             "Activate it and run the command again."
-            for tenant in self.tenants
+            for name, tenants in read
+            for tenant in tenants
             if not tenant.active
         ]
 
@@ -236,6 +242,11 @@ def _count(handle: weaviate.collections.Collection) -> int:
     return 0 if total is None else total
 
 
+def _ids(handle: weaviate.collections.Collection) -> set[str]:
+    """The id of every object a tenanted *handle* holds, reading no property and no vector."""
+    return {str(obj.uuid) for obj in handle.iterator(return_properties=[])}
+
+
 def _say(line: str) -> None:
     """Report progress on stdout."""
     print(line, flush=True)
@@ -314,7 +325,11 @@ class _Migration:
             return ClassPlan(name=name, action=action)
         source = name if action in (Action.MIGRATE, Action.RESTART) else copy
         tenants = self._tenant_reports(source, count=count)
-        return ClassPlan(name=name, action=action, source=source, tenants=tenants)
+        restart = action is Action.RESTART
+        copy_tenants = self._tenant_reports(copy, count=False) if restart else []
+        return ClassPlan(
+            name=name, action=action, source=source, tenants=tenants, copy_tenants=copy_tenants
+        )
 
     def _tenant_reports(self, source: str, *, count: bool) -> list[TenantReport]:
         """Every tenant of *source* with its status, and its count when asked and active."""
@@ -338,9 +353,9 @@ class _Migration:
 
         Raises:
             MigrationError: On a count mismatch, a rejected write, an object with no
-                vector, or a copy beside an outdated ``X`` that holds more than ``X``. Nothing
-                after the failing step runs, so ``X__migrating`` is kept and, while copying
-                out, ``X`` is not deleted.
+                vector, or a copy beside an outdated ``X`` holding an object ``X`` does not
+                hold. Nothing after the failing step runs, so ``X__migrating`` is kept and,
+                while copying out, ``X`` is not deleted.
         """
         name, copy = plan.name, copy_name(plan.name)
         _say(f"{name}: {plan.action.value}")
@@ -360,26 +375,30 @@ class _Migration:
         _say(f"{name}: migrated")
 
     def _check_partial(self, name: str) -> None:
-        """Keep ``X__migrating`` unless, tenant by tenant, it holds no more than ``X``.
+        """Keep ``X__migrating`` unless, tenant by tenant, every object it holds is one ``X`` holds.
 
-        A copy beside a class that still needs migrating is a copy-out that stopped part-way,
-        so it holds part of what ``X`` holds, and is dropped. A copy that holds more is not
-        that copy, and may be the only place some objects are: the run stops and keeps it.
+        A copy beside a class that still needs migrating is a copy-out that stopped part-way:
+        every object in it was copied from ``X`` under its own id, so its ids are a subset of
+        ``X``'s, and it is dropped. A copy holding an id ``X`` does not hold is not that copy,
+        and may be the only place that object is: the run stops and keeps both classes. A
+        count says nothing here: a copy holding other objects may hold as many as ``X`` or
+        fewer. Only ids are read.
 
         Raises:
-            MigrationError: When a tenant of the copy holds more objects than ``X`` does.
+            MigrationError: When a tenant of the copy holds an object id that the same tenant
+                of ``X`` does not hold.
         """
         copy = copy_name(name)
         source, partial = self._handle(name), self._handle(copy)
         held = source.tenants.get()
         for tenant in sorted(partial.tenants.get()):
-            copied = _count(partial.with_tenant(tenant))
-            expected = _count(source.with_tenant(tenant)) if tenant in held else 0
-            if copied > expected:
+            expected = _ids(source.with_tenant(tenant)) if tenant in held else set()
+            extra = _ids(partial.with_tenant(tenant)) - expected
+            if extra:
                 msg = (
-                    f"Class '{copy}', tenant '{tenant}' holds {copied} object(s), more than "
-                    f"'{name}' holds ({expected}), so it is not a partial copy of '{name}'. "
-                    "Nothing was deleted."
+                    f"Class '{copy}', tenant '{tenant}' holds {len(extra)} object(s) that "
+                    f"'{name}' does not hold, so it is not a partial copy of '{name}'. "
+                    "Nothing was deleted, and both classes are kept."
                 )
                 raise MigrationError(msg)
 
@@ -466,6 +485,8 @@ def _report(plan: ClassPlan) -> None:
     for tenant in plan.tenants:
         count = "count unavailable" if tenant.count is None else f"{tenant.count} object(s)"
         _say(f"  tenant '{tenant.name}': {tenant.status}, {count}")
+    for tenant in plan.copy_tenants:
+        _say(f"  tenant '{tenant.name}' of {copy_name(plan.name)}: {tenant.status}")
 
 
 def _execute_all(run: _Migration, plans: list[ClassPlan]) -> int:

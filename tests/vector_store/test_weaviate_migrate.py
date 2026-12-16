@@ -119,6 +119,7 @@ class _Cluster:
     def __init__(self) -> None:
         self.classes: dict[str, _FakeClass] = {}
         self.writes: list[str] = []
+        self.id_reads: list[str] = []
         self.skew_on_create: dict[str, int] = {}
         self.rejecting: set[str] = set()
         self.refusing_create: set[str] = set()
@@ -234,10 +235,17 @@ class _FakeHandle:
     def with_tenant(self, tenant: str) -> _FakeHandle:
         return _FakeHandle(self._cluster, self.name, tenant)
 
-    def iterator(self, include_vector: bool = False) -> Iterator[_FakeObject]:
+    def iterator(
+        self, include_vector: bool = False, return_properties: list[str] | None = None
+    ) -> Iterator[_FakeObject]:
+        """Every object of the tenant; ``return_properties=[]`` reads ids only, and is recorded."""
         assert self._tenant is not None
+        ids_only = return_properties == [] and not include_vector
+        if ids_only:
+            self._cluster.id_reads.append(f"{self.name}/{self._tenant}")
         for obj in list(self._cluster.classes[self.name].objects[self._tenant].values()):
-            yield obj if include_vector else replace(obj, vector={})
+            read = obj if include_vector else replace(obj, vector={})
+            yield replace(read, properties={}) if ids_only else read
 
     def over_all(self, *, total_count: bool) -> SimpleNamespace:
         assert self._tenant is not None
@@ -618,48 +626,82 @@ class TestResumableAndIdempotent:
         ]
         assert _objects(cluster, "Lonely") == {"default": {obj.uuid: obj for obj in held}}
 
-    def test_a_partial_copy_beside_an_older_class_is_dropped_first(self) -> None:
+    @pytest.mark.parametrize("copied", [["r1"], ["r1", "r2"]], ids=["strict-subset", "complete"])
+    def test_a_copy_holding_only_objects_of_its_older_class_is_dropped_first(
+        self, copied: list[str]
+    ) -> None:
+        """A copy-out that stopped part-way, or just before the delete, is redone from ``X``."""
         cluster = _Cluster()
         held = [_obj("r1"), _obj("r2")]
         cluster.add_class("Older", _OLDER, {"default": held})
-        cluster.add_class("Older__migrating", _CURRENT, {"default": [_written(held[0])]})
+        cluster.add_class(
+            "Older__migrating", _CURRENT, {"default": [_written(_obj(r)) for r in copied]}
+        )
 
         assert _run(cluster, ["Older"]) == 0
         assert cluster.writes[:2] == ["delete Older__migrating", "create Older__migrating"]
         assert set(cluster.classes) == {"Older"}
         assert _objects(cluster, "Older") == {"default": {obj.uuid: _written(obj) for obj in held}}
 
+    def test_the_restart_reads_ids_of_both_classes_and_nothing_else(self) -> None:
+        cluster = _Cluster()
+        cluster.add_class("Older", _OLDER, {"default": [_obj("r1"), _obj("r2")]})
+        cluster.add_class("Older__migrating", _CURRENT, {"default": [_written(_obj("r1"))]})
+
+        assert _run(cluster, ["Older"]) == 0
+        assert sorted(cluster.id_reads) == ["Older/default", "Older__migrating/default"]
+
     @pytest.mark.parametrize(
-        ("copied", "message"),
+        ("held", "copied", "extra"),
         [
-            (
-                {"default": [_written(_obj("r1")), _written(_obj("r2"))]},
-                "tenant 'default' holds 2 object(s), more than 'Older' holds (1)",
-            ),
-            ({"acme": [_written(_obj("r1"))]}, "tenant 'acme' holds 1 object(s), more than"),
+            ({"default": ["r3", "r4"]}, {"default": ["r1"]}, "tenant 'default' holds 1 object(s)"),
+            ({"default": ["r3"]}, {"default": ["r1"]}, "tenant 'default' holds 1 object(s)"),
+            ({"default": ["r3"]}, {"default": ["r1", "r3"]}, "tenant 'default' holds 1 object(s)"),
+            ({"default": ["r3"]}, {"acme": ["r3"]}, "tenant 'acme' holds 1 object(s)"),
         ],
-        ids=["more-objects", "a-tenant-the-class-lacks"],
+        ids=["disjoint-fewer", "disjoint-as-many", "one-more", "a-tenant-the-class-lacks"],
     )
-    def test_a_copy_holding_more_than_its_older_class_is_kept(
+    def test_a_copy_holding_an_object_its_older_class_lacks_stops_and_keeps_both(
         self,
-        copied: dict[str, list[_FakeObject]],
-        message: str,
+        held: dict[str, list[str]],
+        copied: dict[str, list[str]],
+        extra: str,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Only a copy that holds part of the class is dropped; any other is kept, unwritten."""
+        """Only a copy whose ids are all ``X``'s is dropped, whatever the two counts are."""
         cluster = _Cluster()
-        cluster.add_class("Older", _OLDER, {"default": [_obj("r3")]})
-        cluster.add_class("Older__migrating", _CURRENT, copied)
+        older = {tenant: [_obj(r) for r in refs] for tenant, refs in held.items()}
+        copy = {tenant: [_written(_obj(r)) for r in refs] for tenant, refs in copied.items()}
+        cluster.add_class("Older", _OLDER, older)
+        cluster.add_class("Older__migrating", _CURRENT, copy)
 
         assert _run(cluster, ["Older"]) == 1
 
         err = capsys.readouterr().err
-        assert f"Class 'Older__migrating', {message}" in err
+        assert f"Class 'Older__migrating', {extra} that 'Older' does not hold" in err
         assert "not a partial copy of 'Older'" in err
         assert cluster.writes == []
-        assert _objects(cluster, "Older__migrating") == {
-            tenant: {obj.uuid: obj for obj in held} for tenant, held in copied.items()
-        }
+        for name, objects in (("Older", older), ("Older__migrating", copy)):
+            expected = {tenant: {obj.uuid: obj for obj in objs} for tenant, objs in objects.items()}
+            assert _objects(cluster, name) == expected
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+    def test_a_tenant_of_the_copy_that_is_not_active_is_refused_before_any_write(
+        self, dry_run: bool, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A restart reads the copy's ids, so the copy's tenants are refused like ``X``'s."""
+        cluster = _Cluster()
+        cluster.add_class("Older", _OLDER, {"default": [_obj("r1")]})
+        cluster.add_class(
+            "Older__migrating",
+            _CURRENT,
+            {"default": [_written(_obj("r1"))], "acme": []},
+            {"acme": TenantActivityStatus.INACTIVE},
+        )
+
+        assert _run(cluster, ["Older"], dry_run=dry_run) == 1
+        assert "Class 'Older__migrating': tenant 'acme' is INACTIVE" in capsys.readouterr().err
+        assert cluster.writes == []
 
     def test_an_error_the_cluster_returns_stops_the_run_and_the_next_run_resumes(
         self, capsys: pytest.CaptureFixture[str]
