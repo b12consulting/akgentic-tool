@@ -27,8 +27,9 @@ the command; while the class is being copied out, that is before the class is de
 
 **A refusal** (a named class that does not exist, a class that is not multi-tenant, a tenant that
 is not active) is found before anything is written. **A stop** (a count that does not match, a
-rejected write, an object with no vector) ends the run at that class and keeps ``X__migrating``;
-classes already migrated stay migrated, and later ones are left untouched.
+rejected write, an object with no vector, a copy that holds more than its class, an error the
+cluster returns) ends the run at that class and keeps ``X__migrating``; classes already
+migrated stay migrated, and later ones are left untouched.
 """
 
 from __future__ import annotations
@@ -336,15 +337,17 @@ class _Migration:
         """Take the steps *plan* decided, in order.
 
         Raises:
-            MigrationError: On a count mismatch, a rejected write or an object with no
-                vector. Nothing after the failing step runs, so ``X__migrating`` is kept and,
-                while copying out, ``X`` is not deleted.
+            MigrationError: On a count mismatch, a rejected write, an object with no
+                vector, or a copy beside an outdated ``X`` that holds more than ``X``. Nothing
+                after the failing step runs, so ``X__migrating`` is kept and, while copying
+                out, ``X`` is not deleted.
         """
         name, copy = plan.name, copy_name(plan.name)
         _say(f"{name}: {plan.action.value}")
         if plan.action is Action.UP_TO_DATE:
             return
         if plan.action is Action.RESTART:
+            self._check_partial(name)
             self._delete(copy)
         if plan.action in (Action.MIGRATE, Action.RESTART):
             self._create(copy)
@@ -355,6 +358,30 @@ class _Migration:
         self._copy(copy, name)
         self._delete(copy)
         _say(f"{name}: migrated")
+
+    def _check_partial(self, name: str) -> None:
+        """Keep ``X__migrating`` unless, tenant by tenant, it holds no more than ``X``.
+
+        A copy beside a class that still needs migrating is a copy-out that stopped part-way,
+        so it holds part of what ``X`` holds, and is dropped. A copy that holds more is not
+        that copy, and may be the only place some objects are: the run stops and keeps it.
+
+        Raises:
+            MigrationError: When a tenant of the copy holds more objects than ``X`` does.
+        """
+        copy = copy_name(name)
+        source, partial = self._handle(name), self._handle(copy)
+        held = source.tenants.get()
+        for tenant in sorted(partial.tenants.get()):
+            copied = _count(partial.with_tenant(tenant))
+            expected = _count(source.with_tenant(tenant)) if tenant in held else 0
+            if copied > expected:
+                msg = (
+                    f"Class '{copy}', tenant '{tenant}' holds {copied} object(s), more than "
+                    f"'{name}' holds ({expected}), so it is not a partial copy of '{name}'. "
+                    "Nothing was deleted."
+                )
+                raise MigrationError(msg)
 
     def _create(self, name: str) -> None:
         create_class(self._client, name)
@@ -442,11 +469,17 @@ def _report(plan: ClassPlan) -> None:
 
 
 def _execute_all(run: _Migration, plans: list[ClassPlan]) -> int:
-    """Execute every plan in order, stopping at the first class that fails."""
+    """Execute every plan in order, stopping at the first class that fails.
+
+    A stop of the command's own and an error the cluster returns end the run alike: the class
+    is named with the reason, and no later step or class runs.
+    """
+    from weaviate.exceptions import WeaviateBaseError
+
     for plan in plans:
         try:
             run.execute(plan)
-        except MigrationError as stop:
+        except (MigrationError, WeaviateBaseError) as stop:
             _complain(f"Stopped at class '{plan.name}': {stop}")
             _complain(f"'{copy_name(plan.name)}' is kept. Fix the cause and run the command again.")
             return 1

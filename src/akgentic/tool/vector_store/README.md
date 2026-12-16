@@ -616,6 +616,9 @@ command before the class is deleted.
 - **Inactive tenants are refused by name.** Every tenant of the class the command reads must be
   `ACTIVE` before anything is written; the command never activates one. Activate the tenants it
   names and run it again.
+- **A class that is not multi-tenant is refused by name**, as the backend refuses to bind one.
+  Without `--collection`, that refusal stops the run before anything is written; name the
+  classes to migrate instead.
 - **It is resumable.** Each class is rebuilt through a copy, `<Class>__migrating`, and the state of
   the class and of its copy decides the next step. After any failure, fix the cause and run the
   same command again.

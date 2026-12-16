@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 from weaviate.classes.config import Tokenization
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
+from weaviate.exceptions import WeaviateBaseError
 
 import akgentic.tool.vector_store.backends as backends_package
 from akgentic.tool.vector_store.backends import weaviate_migrate
@@ -120,6 +121,7 @@ class _Cluster:
         self.writes: list[str] = []
         self.skew_on_create: dict[str, int] = {}
         self.rejecting: set[str] = set()
+        self.refusing_create: set[str] = set()
         self.closed = False
         self.collections = _FakeCollections(self)
 
@@ -157,6 +159,8 @@ class _FakeCollections:
         self, *, name: str, vector_config: object, properties: list[Any], multi_tenancy_config: Any
     ) -> None:
         """Record the create, and build the config from the ``Property`` objects passed."""
+        if name in self._cluster.refusing_create:
+            raise WeaviateBaseError(f"the cluster refused to create {name}")
         self._cluster.writes.append(f"create {name}")
         assert name not in self._cluster.classes
         config = _FakeConfig(
@@ -625,6 +629,62 @@ class TestResumableAndIdempotent:
         assert set(cluster.classes) == {"Older"}
         assert _objects(cluster, "Older") == {"default": {obj.uuid: _written(obj) for obj in held}}
 
+    @pytest.mark.parametrize(
+        ("copied", "message"),
+        [
+            (
+                {"default": [_written(_obj("r1")), _written(_obj("r2"))]},
+                "tenant 'default' holds 2 object(s), more than 'Older' holds (1)",
+            ),
+            ({"acme": [_written(_obj("r1"))]}, "tenant 'acme' holds 1 object(s), more than"),
+        ],
+        ids=["more-objects", "a-tenant-the-class-lacks"],
+    )
+    def test_a_copy_holding_more_than_its_older_class_is_kept(
+        self,
+        copied: dict[str, list[_FakeObject]],
+        message: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Only a copy that holds part of the class is dropped; any other is kept, unwritten."""
+        cluster = _Cluster()
+        cluster.add_class("Older", _OLDER, {"default": [_obj("r3")]})
+        cluster.add_class("Older__migrating", _CURRENT, copied)
+
+        assert _run(cluster, ["Older"]) == 1
+
+        err = capsys.readouterr().err
+        assert f"Class 'Older__migrating', {message}" in err
+        assert "not a partial copy of 'Older'" in err
+        assert cluster.writes == []
+        assert _objects(cluster, "Older__migrating") == {
+            tenant: {obj.uuid: obj for obj in held} for tenant, held in copied.items()
+        }
+
+    def test_an_error_the_cluster_returns_stops_the_run_and_the_next_run_resumes(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = _Cluster()
+        held = [_obj("r1"), _obj("r2")]
+        cluster.add_class("Older", _OLDER, {"default": held})
+        cluster.add_class("Later", _OLDER, {"default": [_obj("r3")]})
+        cluster.refusing_create.add("Older")
+
+        assert _run(cluster, ["Older", "Later"]) == 1
+
+        err = capsys.readouterr().err
+        assert "Stopped at class 'Older': the cluster refused to create Older" in err
+        assert "'Older__migrating' is kept" in err
+        assert set(cluster.classes) == {"Older__migrating", "Later"}
+        written = {"default": {obj.uuid: _written(obj) for obj in held}}
+        assert _objects(cluster, "Older__migrating") == written
+        assert not any("Later" in write for write in cluster.writes)
+
+        cluster.refusing_create.clear()
+        assert _run(cluster, ["Older", "Later"]) == 0
+        assert set(cluster.classes) == {"Older", "Later"}
+        assert _objects(cluster, "Older") == written
+
     def test_a_copy_beside_an_up_to_date_class_is_copied_back_without_a_delete(self) -> None:
         cluster = _Cluster()
         held = [_written(_obj("r1")), _written(_obj("r2"))]
@@ -889,6 +949,16 @@ class TestTheCommandNeverEmbeds:
         }
         assert "create_class" in names
         assert not names & {"Property", "DataType", "Configure", "Tokenization"}
+        tree = ast.parse(Path(str(weaviate_migrate.__file__)).read_text(encoding="utf-8"))
+        creates = [
+            ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and node.attr == "create"
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "collections"
+        ]
+        assert creates == [], f"weaviate_migrate creates a class itself: {creates}"
 
     def test_the_backends_package_does_not_import_the_command(self) -> None:
         imports = _imports(Path(str(backends_package.__file__)))
