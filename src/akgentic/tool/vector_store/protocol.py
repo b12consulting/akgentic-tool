@@ -357,7 +357,7 @@ def resolve_store_param(value: VectorStoreParam | bool) -> VectorStoreParam | No
 
 
 # ---------------------------------------------------------------------------
-# path_prefix validation — one constant, one sentence, both backends
+# path_prefix and scope validation — one sentence per rule, every backend
 # ---------------------------------------------------------------------------
 
 PATH_PREFIX_WILDCARDS: Final[str] = "*?"
@@ -381,7 +381,23 @@ PATH_PREFIX_REJECTED: Final[str] = (
     "backend and literal characters on the other, so the same filter would mean "
     "two different things. Use a shorter prefix without them."
 )
-"""The one sentence a rejected prefix is refused with, wherever it is refused."""
+"""The one sentence a prefix carrying a wildcard is refused with, wherever it is refused."""
+
+PATH_PREFIX_LEADING_WHITESPACE_REJECTED: Final[str] = (
+    "A path_prefix cannot start with whitespace: the vector backends read a value's leading "
+    "whitespace differently, so the same filter would mean two different things. Pass the "
+    "prefix without it."
+)
+"""The one sentence a prefix starting with whitespace is refused with, wherever it is refused.
+
+Whitespace at the end of a prefix is accepted: every backend matches it as written."""
+
+SCOPE_EDGE_WHITESPACE_REJECTED: Final[str] = (
+    "A scope cannot start or end with whitespace: the vector backends read a value's edge "
+    "whitespace differently, so the same scope would mean two different things. Pass the "
+    "scope without it."
+)
+"""The one sentence a scope starting or ending with whitespace is refused with."""
 
 SEMANTIC_DISABLED: Final[str] = (
     "Semantic search is switched off for this tool (vector_store=False). "
@@ -405,24 +421,71 @@ misconfiguration is not swallowed under a reassuring sentence (ADR-049 Decision 
 """
 
 
-def check_path_prefix(path_prefix: str | None) -> None:
-    """Raise when *path_prefix* carries a character the two backends read differently.
+def path_prefix_refusal(path_prefix: str | None) -> str | None:
+    """The sentence *path_prefix* is refused with, or ``None`` when every backend accepts it.
 
-    Called at the top of ``search()`` and ``remove()`` on **both** backends, which
-    is where the divergence physically lives. Callers that answer an agent rather
-    than a program — ``workspace_rag_search`` — check the same constant and return
-    :data:`PATH_PREFIX_REJECTED` as a sentence instead of raising; the message is
-    the same either way.
+    The one place the prefix rules are read, so a caller that raises
+    (:func:`check_path_prefix`) and a caller that answers an agent in a sentence
+    (``workspace_rag_search``) refuse the same prefixes with the same words.
+
+    Args:
+        path_prefix: The prefix to validate. ``None`` and ``""`` filter nothing
+            and are always accepted.
+
+    Returns:
+        :data:`PATH_PREFIX_REJECTED` when the prefix contains ``*`` or ``?``;
+        :data:`PATH_PREFIX_LEADING_WHITESPACE_REJECTED` when it starts with
+        whitespace, as ``str.lstrip`` reads it (a no-break space counts); otherwise
+        ``None``.
+    """
+    if not path_prefix:
+        return None
+    if any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
+        return PATH_PREFIX_REJECTED
+    if path_prefix != path_prefix.lstrip():
+        return PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+    return None
+
+
+def check_path_prefix(path_prefix: str | None) -> None:
+    """Raise when *path_prefix* carries a character the backends read differently.
+
+    Called at the top of ``search()``, ``keyword_search()`` and ``remove()`` on
+    every backend, which is where the divergence physically lives. Callers that
+    answer an agent rather than a program — ``workspace_rag_search`` — ask
+    :func:`path_prefix_refusal` and return its sentence instead of raising; the
+    message is the same either way.
 
     Args:
         path_prefix: The prefix to validate. ``None`` and ``""`` filter nothing
             and are always accepted.
 
     Raises:
-        ValueError: When the prefix contains ``*`` or ``?``.
+        ValueError: When the prefix contains ``*`` or ``?``, or starts with
+            whitespace.
     """
-    if path_prefix and any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
-        raise ValueError(PATH_PREFIX_REJECTED)
+    refusal = path_prefix_refusal(path_prefix)
+    if refusal is not None:
+        raise ValueError(refusal)
+
+
+def check_scope(scope: str | None) -> None:
+    """Raise when *scope* starts or ends with whitespace, which the backends read differently.
+
+    Called wherever the protocol takes a scope, on every backend: at the top of
+    ``search()``, ``keyword_search()`` and ``remove()``, beside
+    :func:`check_path_prefix`, and in ``add()`` for every entry's ``scope`` before
+    anything is written. Whitespace is read as ``str.strip`` reads it, so a
+    no-break space counts. Whitespace inside a scope is accepted.
+
+    Args:
+        scope: The scope to validate. ``None`` is always accepted.
+
+    Raises:
+        ValueError: When the scope starts or ends with whitespace.
+    """
+    if scope is not None and scope != scope.strip():
+        raise ValueError(SCOPE_EDGE_WHITESPACE_REJECTED)
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +809,9 @@ class VectorStoreService(Protocol):
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection has not been created.
+            ValueError: If the collection has not been created, or when an entry's
+                ``scope`` starts or ends with whitespace — see :func:`check_scope`.
+                A refused entry list writes nothing.
             RuntimeError: A backend may raise it when it reports entries it
                 failed to write.
         """
@@ -772,8 +837,9 @@ class VectorStoreService(Protocol):
             path_prefix: Restrict removal to entries whose ``path`` starts with this.
 
         Raises:
-            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
-                :func:`check_path_prefix`.
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — or when ``scope``
+                starts or ends with whitespace — see :func:`check_scope`.
         """
         ...
 
@@ -805,8 +871,9 @@ class VectorStoreService(Protocol):
             Search results with hits and collection status.
 
         Raises:
-            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
-                :func:`check_path_prefix`.
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — or when ``scope``
+                starts or ends with whitespace — see :func:`check_scope`.
         """
         ...
 
@@ -830,8 +897,9 @@ class VectorStoreService(Protocol):
           ``forecast`` need not match ``forecasting`` there.
         - **Isolation.** The predicates are exactly those :meth:`search` applies —
           ``scope``, ``path_prefix`` and the backend's team or tenant isolation —
-          built by the **same** code :meth:`search` uses. :func:`check_path_prefix`
-          and :func:`check_shared_scope` raise exactly as they do for :meth:`search`.
+          built by the **same** code :meth:`search` uses. :func:`check_path_prefix`,
+          :func:`check_shared_scope` and :func:`check_scope` raise exactly as they
+          do for :meth:`search`.
         - **No embedding.** It answers when the embedder is down.
         - **Hits.** :class:`SearchHit` s carrying ``ref_type``, ``ref_id``, ``text``,
           ``scope``, ``path`` and ``ordinal``, built as :meth:`search` builds them.
@@ -853,9 +921,11 @@ class VectorStoreService(Protocol):
             Search results with hits and collection status.
 
         Raises:
-            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
-                :func:`check_path_prefix` — when a shared collection is queried
-                without a scope, or when the collection has not been created.
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — when ``scope`` starts
+                or ends with whitespace — see :func:`check_scope` — when a shared
+                collection is queried without a scope, or when the collection has
+                not been created.
         """
         ...
 

@@ -171,12 +171,13 @@ def _make_entry(
     text: str = "hello",
     vector: list[float] | None = None,
 ) -> MagicMock:
-    """Return a mock VectorEntry."""
+    """Return a mock VectorEntry, with no ``scope``, as a ``VectorEntry`` defaults to."""
     entry = MagicMock()
     entry.ref_id = ref_id
     entry.ref_type = ref_type
     entry.text = text
     entry.vector = vector if vector is not None else [0.1, 0.2, 0.3]
+    entry.scope = None
     return entry
 
 

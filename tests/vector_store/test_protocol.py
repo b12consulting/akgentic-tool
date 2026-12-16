@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
+
 import pytest
 from akgentic.core.agent_config import BaseConfig
 from pydantic import ValidationError
@@ -9,6 +14,9 @@ from pydantic import ValidationError
 from akgentic.tool.core.params import BaseToolParam
 from akgentic.tool.vector_store.protocol import (
     EMBEDDING_DIMENSIONS,
+    PATH_PREFIX_LEADING_WHITESPACE_REJECTED,
+    PATH_PREFIX_REJECTED,
+    SCOPE_EDGE_WHITESPACE_REJECTED,
     SHARED_COLLECTIONS,
     CollectionStatus,
     EmbeddingProvider,
@@ -17,10 +25,18 @@ from akgentic.tool.vector_store.protocol import (
     VectorStoreConfig,
     VectorStoreParam,
     VectorStoreService,
+    check_path_prefix,
+    check_scope,
     check_shared_scope,
     collection_is_team_scoped,
+    path_prefix_refusal,
     require_dimension_matches,
 )
+from akgentic.tool.vector_store.vector import VectorEntry
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # CollectionStatus enum tests (AC3)
@@ -437,7 +453,6 @@ class TestVectorStoreService:
 
     def test_structural_subtyping(self) -> None:
         """A class implementing all 5 methods satisfies VectorStoreService."""
-        from akgentic.tool.vector_store.vector import VectorEntry
 
         class _FakeStore:
             def create_collection(self, name: str, config: VectorStoreParam) -> None:
@@ -555,3 +570,211 @@ class TestCheckSharedScope:
     def test_a_team_scoped_collection_needs_no_scope(self, collection: str) -> None:
         """Those collections still have their team predicate, so nothing changes for them."""
         check_shared_scope(collection, None)  # does not raise
+
+
+# ---------------------------------------------------------------------------
+# Edge whitespace in a scope or a path prefix — one rule each, every backend
+# ---------------------------------------------------------------------------
+
+_EDGE_PADDED_SCOPES = [" u/t", "u/t ", "\tu/t", "u/t\n", " u/t", "u/t "]
+"""Scopes that start or end with whitespace, a no-break space included."""
+
+_ACCEPTED_SCOPES = ["u/t", "u/my notes", ""]
+"""Scopes with no whitespace at either end; whitespace inside one is accepted."""
+
+_LEADING_PADDED_PREFIXES = [" docs/", "\tdocs/", " docs/"]
+"""Path prefixes that start with whitespace, a no-break space included."""
+
+_TRAILING_PADDED_PREFIXES = ["docs/ ", "docs/ ", "my docs/"]
+"""Path prefixes whitespace ends or sits inside; both are accepted."""
+
+
+class TestCheckScope:
+    """A scope never starts or ends with whitespace."""
+
+    @pytest.mark.parametrize("scope", _EDGE_PADDED_SCOPES)
+    def test_a_scope_with_leading_or_trailing_whitespace_is_refused(self, scope: str) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            check_scope(scope)
+
+        assert str(excinfo.value) == SCOPE_EDGE_WHITESPACE_REJECTED
+
+    @pytest.mark.parametrize("scope", [None, *_ACCEPTED_SCOPES])
+    def test_a_scope_without_edge_whitespace_is_accepted(self, scope: str | None) -> None:
+        check_scope(scope)  # does not raise
+
+
+class TestPathPrefixRefusal:
+    """One answer for every caller: the sentence a prefix is refused with, or ``None``."""
+
+    @pytest.mark.parametrize("prefix", _LEADING_PADDED_PREFIXES)
+    def test_a_path_prefix_with_leading_whitespace_is_refused(self, prefix: str) -> None:
+        assert path_prefix_refusal(prefix) == PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+        with pytest.raises(ValueError) as excinfo:
+            check_path_prefix(prefix)
+        assert str(excinfo.value) == PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+
+    @pytest.mark.parametrize("prefix", ["docs/*", "docs/?ne.md", " docs/*"])
+    def test_a_path_prefix_with_a_wildcard_is_refused_for_the_wildcard(self, prefix: str) -> None:
+        assert path_prefix_refusal(prefix) == PATH_PREFIX_REJECTED
+
+    @pytest.mark.parametrize("prefix", [None, "", "docs/", *_TRAILING_PADDED_PREFIXES])
+    def test_a_path_prefix_with_trailing_whitespace_is_accepted(self, prefix: str | None) -> None:
+        assert path_prefix_refusal(prefix) is None
+        check_path_prefix(prefix)  # does not raise
+
+
+_SHARED = "workspace_chunks"
+_SCOPE = "u/t"
+
+
+@dataclass(frozen=True)
+class _Subject:
+    """A backend under test, and whether anything reached its storage.
+
+    ``written`` reads the store itself for an index held in this process, and the
+    client double for a cluster.
+    """
+
+    store: VectorStoreService
+    written: Callable[[], bool]
+
+
+def _holds_a_row(store: VectorStoreService) -> bool:
+    return bool(store.search(_SHARED, [1.0, 0.0], 10, scope=_SCOPE).hits)
+
+
+def _inmemory(tmp_path: Path) -> _Subject:
+    pytest.importorskip("numpy")
+    from akgentic.tool.vector_store.backends.inmemory import InMemoryBackend
+
+    store = InMemoryBackend()
+    return _Subject(store, lambda: _holds_a_row(store))
+
+
+def _local(tmp_path: Path) -> _Subject:
+    pytest.importorskip("numpy")
+    from akgentic.tool.vector_store.backends.local import LocalBackend
+
+    store = LocalBackend(root=str(tmp_path))
+    return _Subject(store, lambda: _holds_a_row(store))
+
+
+def _qdrant(tmp_path: Path) -> _Subject:
+    pytest.importorskip("qdrant_client")
+    from akgentic.tool.vector_store.backends.qdrant import QdrantBackend
+
+    client = MagicMock()
+    client.collection_exists.return_value = False
+    client.scroll.return_value = ([], None)
+    client.query_points.return_value = SimpleNamespace(points=[])
+    return _Subject(QdrantBackend(client=client, team_id="team-a"), lambda: client.upsert.called)
+
+
+def _weaviate(tmp_path: Path) -> _Subject:
+    pytest.importorskip("weaviate")
+    from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
+
+    client = MagicMock()
+    client.collections.exists.return_value = False
+    handle = client.collections.get.return_value.with_tenant.return_value
+    handle.batch.failed_objects = []
+    store = WeaviateBackend(client=client, team_id="team-a")
+    return _Subject(store, lambda: handle.batch.dynamic.called)
+
+
+_BUILDERS: dict[str, Callable[[Path], _Subject]] = {
+    "inmemory": _inmemory,
+    "local": _local,
+    "qdrant": _qdrant,
+    "weaviate": _weaviate,
+}
+
+_QUERIES: dict[str, Callable[[VectorStoreService, str, str | None], object]] = {
+    "search": lambda store, scope, prefix: store.search(
+        _SHARED, [1.0, 0.0], 5, scope=scope, path_prefix=prefix
+    ),
+    "keyword_search": lambda store, scope, prefix: store.keyword_search(
+        _SHARED, "alpha", 5, scope=scope, path_prefix=prefix
+    ),
+    "remove": lambda store, scope, prefix: store.remove(
+        _SHARED, ["c1"], scope=scope, path_prefix=prefix
+    ),
+}
+
+
+def _entry(ref_id: str, scope: str | None) -> VectorEntry:
+    return VectorEntry(
+        ref_type="chunk", ref_id=ref_id, text="alpha", vector=[1.0, 0.0], scope=scope, path="a.md"
+    )
+
+
+@pytest.fixture(params=sorted(_BUILDERS))
+def subject(request: pytest.FixtureRequest, tmp_path: Path) -> _Subject:
+    """Every registered backend, holding the shared collection."""
+    built = _BUILDERS[request.param](tmp_path)
+    built.store.create_collection(_SHARED, VectorStoreParam(dimension=2))
+    return built
+
+
+class TestEveryBackendRefusesEdgeWhitespace:
+    """Each rule is the protocol's, so every backend refuses with the same sentence.
+
+    The backends read a value's edge whitespace differently, so a scope with
+    whitespace at either end, or a path prefix with whitespace at its start, is
+    refused wherever the protocol takes one, before anything is read or written.
+    """
+
+    @pytest.mark.parametrize("method", sorted(_QUERIES))
+    @pytest.mark.parametrize("scope", _EDGE_PADDED_SCOPES)
+    def test_a_scope_with_leading_or_trailing_whitespace_is_refused(
+        self, subject: _Subject, method: str, scope: str
+    ) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _QUERIES[method](subject.store, scope, None)
+
+        assert str(excinfo.value) == SCOPE_EDGE_WHITESPACE_REJECTED
+
+    @pytest.mark.parametrize("method", sorted(_QUERIES))
+    @pytest.mark.parametrize("scope", _ACCEPTED_SCOPES)
+    def test_a_scope_without_edge_whitespace_is_accepted(
+        self, subject: _Subject, method: str, scope: str
+    ) -> None:
+        _QUERIES[method](subject.store, scope, None)  # does not raise
+
+    @pytest.mark.parametrize("scope", _EDGE_PADDED_SCOPES)
+    def test_add_refuses_an_entry_whose_scope_has_edge_whitespace_and_writes_nothing(
+        self, subject: _Subject, scope: str
+    ) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            subject.store.add(_SHARED, [_entry("c1", _SCOPE), _entry("c2", scope)])
+
+        assert str(excinfo.value) == SCOPE_EDGE_WHITESPACE_REJECTED
+        assert not subject.written()
+
+    def test_add_writes_entries_whose_scopes_have_no_edge_whitespace(
+        self, subject: _Subject
+    ) -> None:
+        """Guards the guard above: the probe it reads sees a write when there is one."""
+        subject.store.add(
+            _SHARED, [_entry("c1", _SCOPE), _entry("c2", "u/my notes"), _entry("c3", None)]
+        )
+
+        assert subject.written()
+
+    @pytest.mark.parametrize("method", sorted(_QUERIES))
+    @pytest.mark.parametrize("prefix", _LEADING_PADDED_PREFIXES)
+    def test_a_path_prefix_with_leading_whitespace_is_refused(
+        self, subject: _Subject, method: str, prefix: str
+    ) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _QUERIES[method](subject.store, _SCOPE, prefix)
+
+        assert str(excinfo.value) == PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+
+    @pytest.mark.parametrize("method", sorted(_QUERIES))
+    @pytest.mark.parametrize("prefix", _TRAILING_PADDED_PREFIXES)
+    def test_a_path_prefix_with_trailing_whitespace_is_accepted(
+        self, subject: _Subject, method: str, prefix: str
+    ) -> None:
+        _QUERIES[method](subject.store, _SCOPE, prefix)  # does not raise

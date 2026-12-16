@@ -17,6 +17,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
 )
 from akgentic.tool.vector_store.registry import BackendContext, BackendSpec, register_backend
@@ -153,8 +154,11 @@ class InMemoryBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection does not exist.
+            ValueError: If the collection does not exist, or an entry's ``scope``
+                starts or ends with whitespace; nothing is written then.
         """
+        for entry in entries:
+            check_scope(entry.scope)
         index = self._get_index(collection)
         for entry in entries:
             index.add(entry)
@@ -188,6 +192,7 @@ class InMemoryBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         index = self._get_index(collection)
         if scope is None and path_prefix is None:
             index.remove(set(ref_ids))
@@ -240,6 +245,7 @@ class InMemoryBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         index = self._get_index(collection)
         scoped = scope is not None or path_prefix is not None
         refined = query is not None and (bool(query.filters) or query.score_threshold is not None)
@@ -287,6 +293,7 @@ class InMemoryBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         index = self._get_index(collection)
         hits = _keyword_hits(index, query, top_k, scope, path_prefix)
         return SearchResult(hits=hits, status=CollectionStatus.READY)

@@ -157,11 +157,7 @@ from akgentic.tool.core import ContextState, _resolve
 # ``/workspace_rag_search`` closure's annotations with ``get_type_hints`` against
 # this module's globals, and ``RestOfLine`` is what it reads there.
 from akgentic.tool.core.commands import RestOfLine
-from akgentic.tool.vector_store.protocol import (
-    PATH_PREFIX_REJECTED,
-    PATH_PREFIX_WILDCARDS,
-    VectorStoreParam,
-)
+from akgentic.tool.vector_store.protocol import VectorStoreParam, path_prefix_refusal
 from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, atomic_write, hold
 from akgentic.tool.workspace.rag.actor import _INDEXABLE_EXTENSIONS
 from akgentic.tool.workspace.rag.context import render_index_state
@@ -199,18 +195,12 @@ logger = logging.getLogger(__name__)
 # behind a mailbox. ``workspace_rag_index`` answers it **bare**, as this string;
 # ``workspace_rag_search`` answers a ``RagSearchResult`` carrying it as ``note``.
 
-_REJECTED_PREFIX = PATH_PREFIX_REJECTED
-"""What a search answers for a ``path_prefix`` carrying ``*`` or ``?``.
-
-The characters and the sentence both live in ``vector_store/protocol.py``, beside
-the two backends that read a prefix differently, so this capability and the guard
-underneath it cannot drift apart. This layer **returns** the sentence rather than
-raising it: a wildcard is a mistake the agent can correct from the answer alone.
-
-**One copy, since story 57-1.** ``rag/actor.py`` aliased the same constant, as
-defence in depth for an ask with a public-shaped signature; no such ask exists any
-more, and a second copy would be a second sentence waiting to drift.
-"""
+# What a search answers for a refused ``path_prefix`` is
+# ``vector_store.protocol.path_prefix_refusal``'s sentence: the rules and their
+# sentences live there, beside the backends that read a prefix differently, so this
+# capability and the guard underneath it cannot drift apart. This layer **returns**
+# the sentence rather than raising it: a refused prefix is a mistake the agent can
+# correct from the answer alone.
 
 IN_ACTOR_BACKEND = "inmemory"
 """The backend that keeps its index inside the store actor's serialisable state."""
@@ -981,7 +971,7 @@ class RagFactories:
         **The order of the three gates below is load-bearing and is pinned by a
         spec.** A ``None`` cache is "this card never bound a tree", which is the
         position the ``None`` proxy held before — ``_build_document_cache`` runs in
-        ``observer()``, so an unbound card has neither. The wildcard check comes
+        ``observer()``, so an unbound card has neither. The prefix check comes
         next, so a refused prefix costs nothing at all whatever the tree's state.
         The availability gate comes last of the three, and it now sits **ahead of
         the vector leg** where the actor's sat behind it. That changes no answer —
@@ -994,7 +984,7 @@ class RagFactories:
         unclosable belongs to the *other* degraded state — ``create_collection``
         raised — which this gate does not cover and which still pays it; see
         :meth:`_retrieval_bound`. Swapping the middle two gates would silently
-        flip what a degraded tree answers to a wildcard prefix.
+        flip what a degraded tree answers to a refused prefix.
 
         The values are read **at ``get_tools()`` or ``get_commands()`` time**, which
         is after ``observer()`` has run, so the cache, the engine, the collection
@@ -1020,8 +1010,9 @@ class RagFactories:
                 return RagSearchResult(note=_UNAVAILABLE)
             # Ahead of the embed and the search, so a refused prefix costs
             # nothing at all — no round trip and no embedding credit.
-            if any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
-                return RagSearchResult(note=_REJECTED_PREFIX)
+            refusal = path_prefix_refusal(path_prefix)
+            if refusal is not None:
+                return RagSearchResult(note=refusal)
             if not available:
                 return RagSearchResult(note=_UNAVAILABLE)
             try:

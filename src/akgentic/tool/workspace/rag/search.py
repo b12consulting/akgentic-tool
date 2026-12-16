@@ -246,8 +246,8 @@ def search_documents(
         top_k: How many hits to answer with, clamped to at least one.
         scope: The resolved workspace path every query is scoped to.
         path_prefix: Restrict the search to paths starting with this. Already
-            checked for metacharacters by the caller — see
-            :data:`~akgentic.tool.vector_store.protocol.PATH_PREFIX_WILDCARDS`.
+            checked by the caller — see
+            :func:`~akgentic.tool.vector_store.protocol.path_prefix_refusal`.
         alpha: Weight of the vector leg. ``None`` takes the fusion module's own
             default, which is the value the Weaviate client sends.
         score_threshold: Minimum **raw** cosine score, applied before fusion.

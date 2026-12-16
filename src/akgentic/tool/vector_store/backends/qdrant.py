@@ -33,6 +33,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
     collection_is_team_scoped,
     row_object_id,
@@ -303,10 +304,13 @@ class QdrantBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection has not been created.
+            ValueError: If the collection has not been created, or an entry's
+                ``scope`` starts or ends with whitespace; nothing is written then.
         """
         from qdrant_client import models
 
+        for entry in entries:
+            check_scope(entry.scope)
         self._check_collection(collection)
         tenant = self._collection_tenants.get(collection) or self._tenant
         points = [
@@ -357,6 +361,7 @@ class QdrantBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         selector = self._build_filter(collection, None, scope=scope)
         selector.must.append(  # type: ignore[union-attr]
@@ -441,6 +446,7 @@ class QdrantBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         limit = top_k if path_prefix is None else max(top_k * 4, top_k)
         response = self._client.query_points(
@@ -506,6 +512,7 @@ class QdrantBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         shared = self._build_filter(collection, None, scope=scope)
         terms = query.split()

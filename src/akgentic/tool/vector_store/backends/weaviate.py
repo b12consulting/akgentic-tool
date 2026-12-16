@@ -19,6 +19,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
     collection_is_team_scoped,
     row_object_id,
@@ -483,10 +484,13 @@ class WeaviateBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection has not been created.
+            ValueError: If the collection has not been created, or an entry's
+                ``scope`` starts or ends with whitespace; nothing is written then.
             RuntimeError: If the batch reports one or more failed objects. The
                 message carries the count, the collection and the first failure.
         """
+        for entry in entries:
+            check_scope(entry.scope)
         col = self._get_collection(collection)
         tenant = self._collection_tenants[collection]
 
@@ -566,6 +570,7 @@ class WeaviateBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         col = self._get_collection(collection)
         col.data.delete_many(
             where=Filter.by_property("ref_id").contains_any(ref_ids)
@@ -615,6 +620,7 @@ class WeaviateBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         col = self._get_collection(collection)
 
         result = col.query.near_vector(
@@ -675,6 +681,7 @@ class WeaviateBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         col = self._get_collection(collection)
         filters = self._build_filter(collection, None, scope=scope, path_prefix=path_prefix)
         if not query.split():

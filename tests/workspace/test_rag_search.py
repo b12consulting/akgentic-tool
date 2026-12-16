@@ -62,6 +62,7 @@ from akgentic.core.agent_state import BaseState
 from akgentic.tool.vector_store.backends.inmemory import InMemoryBackend
 from akgentic.tool.vector_store.hybrid import DEFAULT_ALPHA, OVERFETCH
 from akgentic.tool.vector_store.protocol import (
+    PATH_PREFIX_LEADING_WHITESPACE_REJECTED,
     PATH_PREFIX_REJECTED,
     CollectionStatus,
     SearchResult,
@@ -1764,6 +1765,20 @@ class TestThePathPrefixDecision:
         search.run("payment", path_prefix="report*")
 
         assert search.store.searches == []
+        assert search.embedder.embeds == []
+
+    @pytest.mark.parametrize("prefix", [" reports/", "\treports/", " reports/"])
+    def test_a_prefix_starting_with_whitespace_is_refused_in_a_sentence(
+        self, search: SearchHarness, prefix: str
+    ) -> None:
+        """The protocol's second prefix rule, answered as the wildcard one is: in words."""
+        search.index("invoice.md", _INVOICE, [_FIRST])
+
+        answer = search.run("payment", path_prefix=prefix)
+
+        assert answer.note == PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+        assert search.store.searches == []
+        assert search.store.keyword_searches == []
         assert search.embedder.embeds == []
 
     def test_the_in_memory_backend_treats_a_metacharacter_literally(self) -> None:
