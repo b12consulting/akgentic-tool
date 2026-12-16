@@ -33,6 +33,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
     collection_is_team_scoped,
     row_object_id,
@@ -117,8 +118,12 @@ def _path_starts_with(payload: Mapping[str, object], path_prefix: str) -> bool:
     """Whether a stored point's ``path`` starts with *path_prefix* — the client-side leg.
 
     Qdrant has no native prefix operator, so every read that takes a
-    ``path_prefix`` applies it here, to the payload it got back.
+    ``path_prefix`` applies it here, to the payload it got back. An empty prefix
+    filters nothing, so a point without a ``path`` matches it too, as it does on
+    every other backend.
     """
+    if not path_prefix:
+        return True
     path = payload.get(PATH_PAYLOAD)
     return isinstance(path, str) and path.startswith(path_prefix)
 
@@ -303,10 +308,13 @@ class QdrantBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection has not been created.
+            ValueError: If the collection has not been created, or an entry's
+                ``scope`` starts or ends with whitespace; nothing is written then.
         """
         from qdrant_client import models
 
+        for entry in entries:
+            check_scope(entry.scope)
         self._check_collection(collection)
         tenant = self._collection_tenants.get(collection) or self._tenant
         points = [
@@ -357,6 +365,7 @@ class QdrantBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         selector = self._build_filter(collection, None, scope=scope)
         selector.must.append(  # type: ignore[union-attr]
@@ -441,6 +450,7 @@ class QdrantBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         limit = top_k if path_prefix is None else max(top_k * 4, top_k)
         response = self._client.query_points(
@@ -506,6 +516,7 @@ class QdrantBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         self._check_collection(collection)
         shared = self._build_filter(collection, None, scope=scope)
         terms = query.split()

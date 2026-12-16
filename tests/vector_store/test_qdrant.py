@@ -735,3 +735,58 @@ class TestKeywordSearch:
         with pytest.raises(ValueError, match="does not exist"):
             backend.keyword_search("planning", "payment", 5)
         client.scroll.assert_not_called()
+
+
+def _pathless_point(ref_id: str) -> SimpleNamespace:
+    """A point written without a ``path``, as a planning entry is."""
+    return SimpleNamespace(
+        id=ref_id,
+        score=0.9,
+        payload={
+            "ref_type": "chunk",
+            "ref_id": ref_id,
+            "text": f"payment {ref_id}",
+            "scope": "u/t",
+        },
+    )
+
+
+class TestAnEmptyPathPrefixFiltersNothing:
+    """``path_prefix=""`` matches every point, one without a ``path`` included."""
+
+    def _backend(self) -> tuple[QdrantBackend, MagicMock]:
+        backend, client = _make_backend()
+        backend.create_collection("planning", VectorStoreParam())
+        return backend, client
+
+    def test_search_returns_a_point_without_a_path(self) -> None:
+        backend, client = self._backend()
+        client.query_points.return_value = SimpleNamespace(
+            points=[
+                _pathless_point("bare"),
+                SimpleNamespace(score=0.8, **vars(_point("on", "a.md"))),
+            ]
+        )
+
+        result = backend.search("planning", [0.1, 0.2, 0.3], top_k=5, path_prefix="")
+
+        assert [hit.ref_id for hit in result.hits] == ["bare", "on"]
+
+    def test_keyword_search_returns_a_point_without_a_path(self) -> None:
+        backend, client = self._backend()
+        client.scroll.return_value = ([_pathless_point("bare")], None)
+
+        result = backend.keyword_search("planning", "payment", 5, path_prefix="")
+
+        assert [hit.ref_id for hit in result.hits] == ["bare"]
+
+    def test_remove_removes_a_point_without_a_path(self) -> None:
+        from qdrant_client import models
+
+        backend, client = self._backend()
+        client.scroll.return_value = ([_pathless_point("bare")], None)
+
+        backend.remove("planning", ["bare"], path_prefix="")
+
+        selector = client.delete.call_args[1]["points_selector"]
+        assert selector == models.PointIdsList(points=["bare"])

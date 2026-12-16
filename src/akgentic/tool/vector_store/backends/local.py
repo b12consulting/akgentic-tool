@@ -64,6 +64,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
     row_object_id,
 )
@@ -210,8 +211,11 @@ class LocalBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection does not exist.
+            ValueError: If the collection does not exist, or an entry's ``scope``
+                starts or ends with whitespace; nothing is written then.
         """
+        for entry in entries:
+            check_scope(entry.scope)
         with self._lock, self._hold(collection, fcntl.LOCK_EX):
             self._refresh_locked(collection)
             index = self._get_index(collection)
@@ -287,6 +291,7 @@ class LocalBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         with self._lock, self._hold(collection, fcntl.LOCK_EX):
             self._refresh_locked(collection)
             index = self._get_index(collection)
@@ -336,6 +341,7 @@ class LocalBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         with self._lock, self._hold(collection, fcntl.LOCK_SH):
             self._refresh_locked(collection)
             index = self._get_index(collection)
@@ -384,6 +390,7 @@ class LocalBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         with self._lock, self._hold(collection, fcntl.LOCK_SH):
             self._refresh_locked(collection)
             index = self._get_index(collection)
