@@ -445,6 +445,20 @@ default to `None`, and an entry that sets none of them is written exactly as it 
 existed. Both predicates are applied **before** `top_k`, in the cluster on Weaviate and before the
 cut in memory, so a scoped search returns a full `top_k` of its own entries.
 
+**What a `scope` and a `path_prefix` may hold.** Each rule refuses a character the backends read
+differently, so the same filter would mean two different things on two backends. Every backend
+raises `ValueError` with the same sentence:
+
+- A `path_prefix` cannot contain `*` or `?`.
+- A `path_prefix` cannot start with whitespace. Whitespace at its end, or inside it, is accepted.
+- A `scope` cannot start or end with whitespace. Whitespace inside it is accepted.
+
+Whitespace is read as Python's `str.strip` reads it, so a no-break space counts. The rules apply
+in `search`, `keyword_search` and `remove`, and `add` refuses an entry list holding a `scope` with
+edge whitespace before it writes anything. `workspace_rag_search` answers a refused prefix with
+the same sentence rather than raising. An empty `path_prefix` filters nothing on every backend, so
+it also matches an entry without a `path`.
+
 ### Embedding belongs to the consumer, not to the store
 
 The store embeds nothing. The code that owns a `VectorStoreParam` — the workspace indexer, the
@@ -610,21 +624,28 @@ command before the class is deleted.
 |---|---|
 | `--url` | The cluster URL. Required. |
 | `--api-key-env VAR` | The environment variable holding the API key; omit it for an unauthenticated cluster. No option takes the key itself, and the key is never printed. |
-| `--collection NAME` | A class to migrate, in any case (`planning` names `Planning`); repeat it for several. Without it: every class that warns at bind, plus every class a stopped run left a copy of. |
+| `--collection NAME` | A class to migrate; repeat it for several. Only the first letter is upper-cased (`planning` names `Planning`, `knowledgeGraph` names `KnowledgeGraph`), so give the rest of the name as Weaviate stores it. Without it: every class that warns at bind, every plain (not multi-tenant) class with the same outdated schema — the bind refuses such a class without a warning, and the command refuses it by name — plus every class a stopped run left a copy of. |
 | `--dry-run` | Report what a run would do, and change nothing. |
 
 - **Inactive tenants are refused by name.** Every tenant of the class the command reads must be
-  `ACTIVE` before anything is written; the command never activates one. Activate the tenants it
-  names and run it again.
+  `ACTIVE` before anything is written, and so must every tenant of a copy a restart reads; the
+  command never activates one. Activate the tenants it names and run it again.
 - **A class that is not multi-tenant is refused by name**, as the backend refuses to bind one.
   Without `--collection`, that refusal stops the run before anything is written; name the
   classes to migrate instead.
 - **It is resumable.** Each class is rebuilt through a copy, `<Class>__migrating`, and the state of
   the class and of its copy decides the next step. After any failure, fix the cause and run the
   same command again.
-- **It stops at the first class that fails**, keeps that class's copy, and exits `1`. Classes
-  already rebuilt stay rebuilt, and later ones are left untouched. A class that is up to date is
-  not written to.
+- **A copy beside a class that still needs rebuilding is redone only when it is part of that
+  class.** The command reads the object ids of both, tenant by tenant, and drops the copy only
+  when every id it holds is one the class holds. Otherwise it stops, keeps both, and says so.
+- **It stops at the first class that fails**, keeps that class's copy when there is one, and exits
+  `1`. Classes already rebuilt stay rebuilt, and later ones are left untouched. An error the
+  cluster returns while the command reads the classes stops it the same way, before anything is
+  written.
+- **A class that is up to date is not rebuilt.** With no copy beside it, it is not written to.
+  With a copy a stopped run left beside it, the copy is written back into it by object id, and
+  then deleted.
 
 ---
 

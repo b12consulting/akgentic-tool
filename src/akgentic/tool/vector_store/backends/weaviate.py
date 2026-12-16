@@ -144,8 +144,10 @@ share a collection without ever meeting in a result set.
 
 Stamped only when the entry sets it, so an entry from planning or the knowledge graph
 writes exactly the properties it wrote before this existed — and provokes no
-auto-schema change on the ``Planning`` and ``Knowledge_graph`` classes, which were
-created before the property and are never backfilled.
+auto-schema change on a ``Planning`` or ``Knowledge_graph`` class created before the
+property. Nothing backfills such a class on write; the migration command
+(``backends/weaviate_migrate.py``) rebuilds it through :func:`create_class`, which
+declares ``scope`` and ``path`` on it, as on every class it creates.
 """
 
 PATH_PROPERTY: str = "path"
@@ -449,8 +451,9 @@ class WeaviateBackend:
 
         ``scope``, ``path`` and ``ordinal`` follow the opposite rule and are written
         **only when the entry sets them**. A Weaviate class created before a property
-        existed never gains it, so the live ``Planning`` and ``Knowledge_graph``
-        classes have no such properties; stamping a default would ask the cluster to
+        existed does not gain it on write, so a ``Planning`` or ``Knowledge_graph``
+        class from that time has no such properties until the migration command
+        rebuilds it with the full schema; stamping a default would ask the cluster to
         auto-extend a schema those producers never asked for. Omitting them keeps an
         entry from planning or the knowledge graph byte-identical to what it was
         before this dimension existed.

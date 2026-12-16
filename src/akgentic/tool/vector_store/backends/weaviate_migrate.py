@@ -543,8 +543,9 @@ def migrate(
 
     Args:
         client: A connected client; the caller owns it and closes it.
-        collections: The classes to migrate, in any case; ``None`` or empty selects every
-            class that needs it (see :func:`select_classes`).
+        collections: The classes to migrate, each with its first letter in either case
+            (see :func:`normalise_class_name`); ``None`` or empty selects every class that
+            needs it (see :func:`select_classes`).
         dry_run: Report and change nothing.
 
     Returns:
