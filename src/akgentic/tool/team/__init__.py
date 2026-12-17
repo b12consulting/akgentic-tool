@@ -18,6 +18,7 @@ from .team import (
     GetRoleProfiles,
     GetTeamRoster,
     HireTeamMember,
+    MemberHire,
     TeamTool,
 )
 
@@ -25,6 +26,7 @@ __all__ = [
     "TeamTool",
     "TeamManagementToolObserver",
     "HireTeamMember",
+    "MemberHire",
     "FireTeamMember",
     "GetTeamRoster",
     "GetRoleProfiles",

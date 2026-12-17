@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from unittest.mock import Mock
 
@@ -12,18 +13,28 @@ from akgentic.core.agent import Akgent
 from akgentic.core.agent_card import AgentCard
 from akgentic.core.agent_config import BaseConfig
 from akgentic.core.orchestrator import Orchestrator
+from pydantic import ValidationError
+from pydantic_ai import Tool
 
 from akgentic.tool.core import TOOL_CALL
-from akgentic.tool.errors import RetriableError, RoleNotHireableError
-from akgentic.tool.team.observer import TeamManagementToolObserver
+from akgentic.tool.errors import (
+    MemberDescriptionRefusedError,
+    MemberNameRefusedError,
+    RetriableError,
+    RoleNotHireableError,
+)
 from akgentic.tool.team import (
     FireTeamMember,
     GetRoleProfiles,
     GetTeamActivity,
     GetTeamRoster,
     HireTeamMember,
+    MemberHire,
+    TeamMemberRow,
+    TeamRosterState,
     TeamTool,
 )
+from akgentic.tool.team.observer import TeamManagementToolObserver
 
 
 def create_test_address(name: str, role: str = "Agent") -> ActorAddressProxy:
@@ -42,6 +53,21 @@ def create_test_address(name: str, role: str = "Agent") -> ActorAddressProxy:
     )
 
 
+def _orchestrator_mock() -> Mock:
+    """An orchestrator fake whose name reservation is explicit, never a truthy ``Mock``.
+
+    ``Mock(spec=Orchestrator)`` answers ``reserve_member_name`` with a ``Mock``, which
+    is truthy, so every hire would pass without exercising the reservation at all.
+    ``get_member_descriptions`` is explicit for the same reason: the roster joins it,
+    and a ``Mock`` would fail the row's ``str`` field inside a provider that swallows it.
+    """
+    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock.reserve_member_name.return_value = True
+    orchestrator_mock.release_member_name.return_value = None
+    orchestrator_mock.get_member_descriptions.return_value = {}
+    return orchestrator_mock
+
+
 def mock_observer() -> Mock:
     """Create a mock TeamManagementToolObserver."""
     observer = Mock(spec=TeamManagementToolObserver)
@@ -49,7 +75,7 @@ def mock_observer() -> Mock:
     observer.myAddress = create_test_address("@Manager", "Manager")
 
     # Mock orchestrator proxy
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team.return_value = []
     observer.proxy_ask.return_value = orchestrator_mock
 
@@ -136,7 +162,7 @@ def test_hire_members_tool_execution():
     config_mock = Mock(spec=BaseConfig)
     agent_card.get_config_copy.return_value = config_mock
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = [agent_card]
     orchestrator_mock.get_team.return_value = []
@@ -151,7 +177,7 @@ def test_hire_members_tool_execution():
     tool.observer(observer_mock)
     hire_members = tool.get_tools()[0]
 
-    result = hire_members(["Developer"])
+    result = hire_members([MemberHire(role="Developer")])
 
     assert isinstance(result, str)
     assert "Members hired:" in result
@@ -161,13 +187,17 @@ def test_hire_members_tool_execution():
 
 
 def test_hire_members_empty_list():
-    """hire_members raises RetriableError for empty roles list."""
+    """hire_members raises RetriableError for an empty members list, worded for members."""
+    observer = mock_observer()
     tool = TeamTool()
-    tool.observer(mock_observer())
+    tool.observer(observer)
     hire_members = tool.get_tools()[0]
 
-    with pytest.raises(RetriableError, match="No roles provided"):
+    with pytest.raises(
+        RetriableError, match=r"^No members provided\. Specify at least one member to hire\.$"
+    ):
         hire_members([])
+    observer.proxy_ask.return_value.reserve_member_name.assert_not_called()
 
 
 def test_fire_members_empty_list():
@@ -182,7 +212,7 @@ def test_fire_members_empty_list():
 
 def test_hire_members_invalid_role():
     """hire_members raises RetriableError for invalid role."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = []  # Empty catalog
     orchestrator_mock.get_team.return_value = []
@@ -196,7 +226,7 @@ def test_hire_members_invalid_role():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RetriableError, match="cannot find agent card"):
-        hire_members(["InvalidRole"])
+        hire_members([MemberHire(role="InvalidRole")])
 
 
 def test_hire_members_string_agent_class():
@@ -207,7 +237,7 @@ def test_hire_members_string_agent_class():
     agent_card.can_be_hired = True  # the hire guard reads this (Story 30.1)
     agent_card.get_agent_class.return_value = "some.module.Agent"  # String instead of type
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = [agent_card]
     orchestrator_mock.get_team.return_value = []
@@ -222,7 +252,7 @@ def test_hire_members_string_agent_class():
 
     # ValueError (not RetriableError) because LLM cannot fix configuration errors
     with pytest.raises(ValueError, match="is a string, not a type"):
-        hire_members(["Developer"])
+        hire_members([MemberHire(role="Developer")])
 
 
 def test_fire_members_tool_execution():
@@ -231,7 +261,7 @@ def test_fire_members_tool_execution():
     member_address.name = "@Developer123"
     member_address.role = "Developer"
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team_member.return_value = member_address
 
     stop_proxy_mock = Mock()
@@ -264,7 +294,7 @@ def test_fire_members_tool_execution():
 
 def test_fire_members_not_found():
     """fire_members raises RetriableError if member not found."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team_member.return_value = None
     orchestrator_mock.get_team.return_value = [create_test_address("@Developer456", "Developer")]
 
@@ -313,7 +343,7 @@ def test_team_tool_get_context_states_disabled() -> None:
 
 def test_team_members():
     """team_members returns formatted team members."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team.return_value = [
         create_test_address("@Manager", "Manager"),
         create_test_address("@Developer", "Developer"),
@@ -340,7 +370,7 @@ def test_team_members():
 
 def test_team_members_empty():
     """team_members returns empty string if no members."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team.return_value = []
 
     observer_mock = Mock(spec=TeamManagementToolObserver)
@@ -372,7 +402,7 @@ def test_team_roles():
         can_be_hired=False,
     )
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_agent_catalog.return_value = [card1, card2]
 
     observer_mock = Mock(spec=TeamManagementToolObserver)
@@ -386,13 +416,13 @@ def test_team_roles():
     result = profiles_command()
 
     assert "Here is the team role list:" in result
-    assert "Developer: Writes code (Skills: python, testing) [hireable]" in result
-    assert "Tester: Tests code (Skills: selenium, pytest) [not hireable]" in result
+    assert "- Developer: Writes code (Skills: python, testing) [hireable]" in result
+    assert "- Tester: Tests code (Skills: selenium, pytest) [not hireable]" in result
 
 
 def test_team_roles_empty():
     """team_roles returns empty string if no roles."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_agent_catalog.return_value = []
 
     observer_mock = Mock(spec=TeamManagementToolObserver)
@@ -433,7 +463,7 @@ def test_fire_members_custom_instructions():
 
 def test_hire_members_batch_with_multiple_errors():
     """hire_members collects all errors before raising."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = []  # Empty catalog - no cards found
     orchestrator_mock.get_team.return_value = []
@@ -448,7 +478,7 @@ def test_hire_members_batch_with_multiple_errors():
 
     # Try to hire multiple invalid roles
     with pytest.raises(RetriableError) as exc_info:
-        hire_members(["InvalidRole1", "InvalidRole2"])
+        hire_members([MemberHire(role="InvalidRole1"), MemberHire(role="InvalidRole2")])
 
     # Should contain both errors
     error_msg = str(exc_info.value)
@@ -465,7 +495,7 @@ def test_hire_members_batch_partial_success():
     agent_card.can_be_hired = True  # the hire guard reads this (Story 30.1)
     agent_card.get_config_copy.return_value = Mock(spec=BaseConfig)
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = [agent_card]
     orchestrator_mock.get_team.return_value = []
@@ -482,7 +512,7 @@ def test_hire_members_batch_partial_success():
 
     # Mix valid and invalid roles
     with pytest.raises(RetriableError) as exc_info:
-        hire_members(["Developer", "InvalidRole"])
+        hire_members([MemberHire(role="Developer"), MemberHire(role="InvalidRole")])
 
     # Should have hired the valid one before failing
     assert observer_mock.createActor.call_count == 1
@@ -493,7 +523,7 @@ def test_hire_members_batch_partial_success():
 
 def test_fire_members_batch_with_multiple_errors():
     """fire_members collects all errors before raising."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team_member.return_value = None
     orchestrator_mock.get_team.return_value = []
 
@@ -522,7 +552,7 @@ def test_fire_members_batch_partial_success():
     valid_address.name = "@Valid123"
     valid_address.role = "Developer"
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
 
     def get_member_side_effect(name):
         if name == "@Valid123":
@@ -639,7 +669,7 @@ def test_hire_member_command_execution():
     config_mock = Mock(spec=BaseConfig)
     agent_card.get_config_copy.return_value = config_mock
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_agent_catalog.return_value = [agent_card]
     orchestrator_mock.get_team.return_value = []
 
@@ -673,7 +703,7 @@ def test_hire_member_command_with_name():
     config_mock = Mock(spec=BaseConfig)
     agent_card.get_config_copy.return_value = config_mock
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_agent_catalog.return_value = [agent_card]
     orchestrator_mock.get_team.return_value = []
 
@@ -697,7 +727,7 @@ def test_hire_member_command_with_name():
 
 def test_hire_member_command_invalid_role():
     """hire_member command raises RetriableError for invalid role."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = ["Developer"]
     orchestrator_mock.get_agent_catalog.return_value = []
     orchestrator_mock.get_team.return_value = []
@@ -720,7 +750,7 @@ def test_fire_member_command_execution():
     member_address.name = "@Developer123"
     member_address.role = "Developer"
 
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team_member.return_value = member_address
 
     stop_proxy_mock = Mock()
@@ -752,7 +782,7 @@ def test_fire_member_command_execution():
 
 def test_fire_member_command_not_found():
     """fire_member command raises RetriableError if member not found."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_team_member.return_value = None
     orchestrator_mock.get_team.return_value = [create_test_address("@Developer456", "Developer")]
 
@@ -787,7 +817,7 @@ def hireable_card(role: str, *, can_be_hired: bool) -> AgentCard:
 
 def hire_guard_observer(catalog: list[AgentCard]) -> Mock:
     """Observer whose orchestrator serves *catalog* and an empty team."""
-    orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock = _orchestrator_mock()
     orchestrator_mock.get_available_roles.return_value = [card.role for card in catalog]
     orchestrator_mock.get_agent_catalog.return_value = catalog
     orchestrator_mock.get_team.return_value = []
@@ -813,7 +843,7 @@ def test_hire_members_refuses_non_hireable_role():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RoleNotHireableError) as exc_info:
-        hire_members(["Manager"])
+        hire_members([MemberHire(role="Manager")])
 
     message = str(exc_info.value)
     assert "Manager" in message
@@ -840,7 +870,7 @@ def test_hire_members_refusal_lists_only_hireable_roles():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RoleNotHireableError) as exc_info:
-        hire_members(["Manager"])
+        hire_members([MemberHire(role="Manager")])
 
     message = str(exc_info.value)
     assert "['Developer']" in message
@@ -858,9 +888,9 @@ def test_hire_members_refusal_and_miss_read_differently():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RoleNotHireableError) as refused:
-        hire_members(["Manager"])
+        hire_members([MemberHire(role="Manager")])
     with pytest.raises(RetriableError) as missed:
-        hire_members(["Nonexistent"])
+        hire_members([MemberHire(role="Nonexistent")])
 
     assert "cannot find agent card" not in str(refused.value)
     assert "cannot find agent card" in str(missed.value)
@@ -887,7 +917,7 @@ def test_hire_members_miss_lists_only_hireable_roles():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RetriableError) as exc_info:
-        hire_members(["Nonexistent"])
+        hire_members([MemberHire(role="Nonexistent")])
 
     message = str(exc_info.value)
     assert "cannot find agent card(s) for role 'Nonexistent'" in message
@@ -932,7 +962,8 @@ def test_hire_path_never_calls_get_available_roles():
     hire_member = tool.get_commands()[HireTeamMember]
 
     with pytest.raises(RetriableError):
-        hire_members(["Nonexistent", "Manager"])  # a miss and a refusal in one batch
+        # a miss and a refusal in one batch
+        hire_members([MemberHire(role="Nonexistent"), MemberHire(role="Manager")])
     with pytest.raises(RetriableError):
         hire_member("Nonexistent")
     with pytest.raises(RoleNotHireableError):
@@ -976,7 +1007,7 @@ def test_hire_members_still_hires_a_hireable_role():
     tool.observer(observer_mock)
     hire_members = tool.get_tools()[0]
 
-    result = hire_members(["Developer"])
+    result = hire_members([MemberHire(role="Developer")])
 
     assert "Members hired:" in result
     assert "@Developer123" in result
@@ -1016,7 +1047,7 @@ def test_hire_members_partial_success_reports_a_refusal_as_a_refusal():
     # Every failure here is a refusal, so the aggregate keeps the typed error even
     # though one role was hired.
     with pytest.raises(RoleNotHireableError) as exc_info:
-        hire_members(["Developer", "Manager"])
+        hire_members([MemberHire(role="Developer"), MemberHire(role="Manager")])
 
     message = str(exc_info.value)
     assert "Partial success - Members hired: ['@Developer123']" in message
@@ -1036,7 +1067,7 @@ def test_hire_members_reports_missing_and_refused_separately():
     hire_members = tool.get_tools()[0]
 
     with pytest.raises(RetriableError) as exc_info:
-        hire_members(["Nonexistent", "Manager"])
+        hire_members([MemberHire(role="Nonexistent"), MemberHire(role="Manager")])
 
     message = str(exc_info.value)
     assert "cannot find agent card(s) for role 'Nonexistent'" in message
@@ -1045,38 +1076,6 @@ def test_hire_members_reports_missing_and_refused_separately():
     # A mixed batch is NOT a pure refusal: flattening it to RoleNotHireableError would
     # tell a caller every failure was a policy refusal when one was a genuine miss.
     assert not isinstance(exc_info.value, RoleNotHireableError)
-
-
-def test_hire_members_bumps_the_suffix_when_the_generated_name_is_taken(monkeypatch):
-    """The auto-name uniqueness bump still runs on the success path (AC #4)."""
-    monkeypatch.setattr("akgentic.tool.team.team.random.randint", lambda _low, _high: 500)
-    observer_mock = hire_guard_observer([hireable_card("Developer", can_be_hired=True)])
-    observer_mock.proxy_ask.return_value.get_team.return_value = [
-        create_test_address("@Developer500", "Developer")
-    ]
-
-    tool = TeamTool()
-    tool.observer(observer_mock)
-    hire_members = tool.get_tools()[0]
-
-    hire_members(["Developer"])
-
-    config = observer_mock.createActor.call_args.kwargs["config"]
-    assert config.name == "@Developer501"
-
-
-def test_hire_member_command_rejects_a_non_string_name():
-    """Explicit-name validation is unchanged: a non-string name is refused (AC #4)."""
-    observer_mock = hire_guard_observer([hireable_card("Developer", can_be_hired=True)])
-
-    tool = TeamTool()
-    tool.observer(observer_mock)
-    hire_member = tool.get_commands()[HireTeamMember]
-
-    with pytest.raises(RetriableError, match="member name must be a string"):
-        hire_member("Developer", 42)
-
-    observer_mock.createActor.assert_not_called()
 
 
 def test_hire_member_command_rejects_an_empty_name():
@@ -1093,18 +1092,548 @@ def test_hire_member_command_rejects_an_empty_name():
     observer_mock.createActor.assert_not_called()
 
 
-def test_hire_member_command_rejects_an_already_taken_name():
-    """Explicit-name validation is unchanged: a taken name is refused (AC #4)."""
+def test_hire_member_command_rejects_a_non_string_name():
+    """Explicit-name validation is unchanged: a non-string name is refused (AC #4)."""
     observer_mock = hire_guard_observer([hireable_card("Developer", can_be_hired=True)])
-    observer_mock.proxy_ask.return_value.get_team.return_value = [
-        create_test_address("@Taken", "Developer")
-    ]
 
     tool = TeamTool()
     tool.observer(observer_mock)
     hire_member = tool.get_commands()[HireTeamMember]
 
-    with pytest.raises(RetriableError, match="already exists"):
-        hire_member("Developer", "@Taken")
+    with pytest.raises(MemberNameRefusedError, match="member name must be a string"):
+        hire_member("Developer", 42)
 
     observer_mock.createActor.assert_not_called()
+    observer_mock.proxy_ask.return_value.reserve_member_name.assert_not_called()
+
+
+# --- Member names and the reservation (Story 71.1) ---------------------------------------
+#
+# The orchestrator fake below reserves with real set semantics and logs every reserve,
+# createActor and release in one list, so the order of the three is asserted, not
+# inferred. The real-orchestrator specs live in test_team_hire_reservation.py.
+
+
+def reservation_observer(
+    catalog: list[AgentCard], taken: tuple[str, ...] = ()
+) -> tuple[Mock, list[tuple[str, str]]]:
+    """An observer whose orchestrator reserves names like the real one, logging every call.
+
+    Args:
+        catalog: The agent cards the orchestrator serves.
+        taken: Names the orchestrator already holds (members or reservations).
+
+    Returns:
+        The observer, and the shared ``(call, name)`` log.
+    """
+    observer_mock = hire_guard_observer(catalog)
+    orchestrator_mock = observer_mock.proxy_ask.return_value
+    reserved = set(taken)
+    log: list[tuple[str, str]] = []
+
+    def reserve(name: str) -> bool:
+        log.append(("reserve", name))
+        if name in reserved:
+            return False
+        reserved.add(name)
+        return True
+
+    def release(name: str) -> None:
+        log.append(("release", name))
+        reserved.discard(name)
+
+    def create(actor_class: type, *, config: BaseConfig) -> ActorAddress:
+        log.append(("createActor", config.name))
+        return create_test_address(config.name, config.role)
+
+    orchestrator_mock.reserve_member_name.side_effect = reserve
+    orchestrator_mock.release_member_name.side_effect = release
+    observer_mock.createActor.side_effect = create
+    return observer_mock, log
+
+
+def _developer_catalog() -> list[AgentCard]:
+    """A catalog holding one hireable role, Developer."""
+    return [hireable_card("Developer", can_be_hired=True)]
+
+
+def test_a_generated_name_is_reserved_then_created_then_released() -> None:
+    """AC 3: name=None hires @Developer<3 digits>, reserved before createActor, released after."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    result = tool.get_tools()[0]([MemberHire(role="Developer")])
+
+    hired = observer_mock.createActor.call_args.kwargs["config"].name
+    assert re.fullmatch(r"@Developer[1-9]\d\d", hired), hired
+    assert result == f"Members hired: ['{hired}']"
+    assert log == [("reserve", hired), ("createActor", hired), ("release", hired)]
+
+
+def test_a_taken_generated_name_moves_on_to_the_next_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused generated name is never released; only the reserved one is."""
+    monkeypatch.setattr("akgentic.tool.team.team.random.randint", lambda _low, _high: 500)
+    observer_mock, log = reservation_observer(_developer_catalog(), taken=("@Developer500",))
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_tools()[0]([MemberHire(role="Developer")])
+
+    assert log == [
+        ("reserve", "@Developer500"),
+        ("reserve", "@Developer501"),
+        ("createActor", "@Developer501"),
+        ("release", "@Developer501"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("requested", "hired"),
+    [
+        ("  Braking  ", "@Braking"),
+        ("@Braking", "@Braking"),
+        (" @Braking\t", "@Braking"),
+        ("Brake-Lead", "@Brake-Lead"),
+    ],
+)
+def test_an_explicit_name_is_stripped_and_prefixed(requested: str, hired: str) -> None:
+    """AC 4: strip, then '@' when missing; '-' stays allowed. Same on both call paths."""
+    for via in ("tool", "command"):
+        observer_mock, log = reservation_observer(_developer_catalog())
+        tool = TeamTool()
+        tool.observer(observer_mock)
+
+        if via == "tool":
+            tool.get_tools()[0]([MemberHire(role="Developer", name=requested)])
+        else:
+            tool.get_commands()[HireTeamMember]("Developer", requested)
+
+        assert log == [("reserve", hired), ("createActor", hired), ("release", hired)], via
+
+
+@pytest.mark.parametrize(
+    ("requested", "rule"),
+    [
+        ("", "member name cannot be empty"),
+        ("   ", "member name cannot be empty"),
+        ("@", "member name cannot be empty"),
+        (" @ ", "member name cannot be empty"),
+        ("#Tool", "member name '#Tool' cannot start with '#'"),
+        ("Bad Name", "member name 'Bad Name' cannot contain whitespace"),
+        ("Bad\tName", "member name 'Bad\tName' cannot contain whitespace"),
+        ("@Bad\u00a0Name", "member name '@Bad\u00a0Name' cannot contain whitespace"),
+    ],
+)
+def test_a_name_breaking_a_rule_is_refused_before_any_reservation(
+    requested: str, rule: str
+) -> None:
+    """AC 4: each rule is a MemberNameRefusedError naming the rule; nothing is reserved."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(MemberNameRefusedError) as exc_info:
+        tool.get_commands()[HireTeamMember]("Developer", requested)
+
+    assert isinstance(exc_info.value, RetriableError)
+    assert exc_info.value.rule.startswith(rule), exc_info.value.rule
+    assert str(exc_info.value) == f"Hire error - {exc_info.value.rule}."
+    assert log == []
+    observer_mock.createActor.assert_not_called()
+
+
+def test_a_taken_explicit_name_is_refused_and_never_released() -> None:
+    """AC 6: a refused reserve raises naming the name, creates nothing and releases nothing.
+
+    Release does not check ownership: releasing a name this hire never reserved would
+    free the reservation of whoever holds it.
+    """
+    observer_mock, log = reservation_observer(_developer_catalog(), taken=("@Taken",))
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(MemberNameRefusedError, match="member name '@Taken' is already taken"):
+        tool.get_commands()[HireTeamMember]("Developer", "Taken")
+
+    assert log == [("reserve", "@Taken")]
+    observer_mock.proxy_ask.return_value.release_member_name.assert_not_called()
+    observer_mock.on_hire.assert_not_called()
+
+
+def test_a_failing_create_actor_releases_the_name_and_propagates() -> None:
+    """AC 6: the release sits in a finally, so a raising createActor still frees the name."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    observer_mock.createActor.side_effect = RuntimeError("actor start failed")
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RuntimeError, match="actor start failed"):
+        tool.get_commands()[HireTeamMember]("Developer", "@Doomed")
+
+    assert log == [("reserve", "@Doomed"), ("release", "@Doomed")]
+    observer_mock.on_hire.assert_not_called()
+
+
+def test_no_team_scan_backs_up_the_reservation() -> None:
+    """AC 6: the reservation is the only uniqueness check — no get_team() beside it."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_tools()[0]([MemberHire(role="Developer", name="@A"), MemberHire(role="Developer")])
+    tool.get_commands()[HireTeamMember]("Developer", "@B")
+
+    observer_mock.proxy_ask.return_value.get_team.assert_not_called()
+
+
+def test_three_failure_kinds_get_three_sentences_after_a_partial_success() -> None:
+    """AC 11: a miss, a role refusal and a name refusal each get their own sentence."""
+    catalog = [
+        hireable_card("Developer", can_be_hired=True),
+        hireable_card("Manager", can_be_hired=False),
+    ]
+    observer_mock, _ = reservation_observer(catalog, taken=("@X",))
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0](
+            [
+                MemberHire(role="Developer", name="@Hired"),
+                MemberHire(role="Nonexistent"),
+                MemberHire(role="Manager"),
+                MemberHire(role="Developer", name="@X"),
+            ]
+        )
+
+    assert type(exc_info.value) is RetriableError  # neither role nor name refusal alone
+    message = str(exc_info.value)
+    assert message.startswith("Partial success - Members hired: ['@Hired']. ")
+    sentences = message.split("Hire errors - ")[1:]
+    assert len(sentences) == 3, message
+    missing, refused, named = sentences
+    assert missing.startswith("cannot find agent card(s) for role 'Nonexistent'.")
+    assert refused.startswith("role 'Manager' cannot be hired.")
+    assert named == (
+        "member name(s) refused: '@X' (role 'Developer'): member name '@X' is already taken."
+    )
+
+
+def test_a_name_refusal_alone_is_not_a_role_refusal() -> None:
+    """AC 11: a role refusal plus a name refusal is a plain RetriableError."""
+    catalog = [
+        hireable_card("Developer", can_be_hired=True),
+        hireable_card("Manager", can_be_hired=False),
+    ]
+    observer_mock, _ = reservation_observer(catalog, taken=("@X",))
+    tool = TeamTool()
+    tool.observer(observer_mock)
+    hire_members = tool.get_tools()[0]
+
+    with pytest.raises(RetriableError) as mixed:
+        hire_members([MemberHire(role="Manager"), MemberHire(role="Developer", name="@X")])
+    with pytest.raises(RetriableError) as names_only:
+        hire_members([MemberHire(role="Developer", name="Bad Name")])
+
+    assert type(mixed.value) is RetriableError
+    assert type(names_only.value) is RetriableError
+    assert "Hireable roles" not in str(names_only.value)  # the role was fine
+    assert "'Bad Name' (role 'Developer'): member name 'Bad Name' cannot contain whitespace" in (
+        str(names_only.value)
+    )
+
+
+def test_a_misspelt_member_key_is_refused_by_the_tool_validator() -> None:
+    """AC 1: an undeclared key inside a member fails validation instead of being dropped."""
+    tool = TeamTool()
+    tool.observer(mock_observer())
+    validator = Tool(tool.get_tools()[0]).function_schema.validator
+
+    validator.validate_python({"members": [{"role": "Developer", "name": "@X"}]})
+    with pytest.raises(ValidationError):
+        validator.validate_python({"members": [{"role": "Developer", "nmae": "@X"}]})
+    with pytest.raises(ValidationError):
+        validator.validate_python({"roles": ["Developer"]})
+
+
+def test_member_name_refused_error_is_retriable() -> None:
+    """The name refusal stays inside the RetriableError hierarchy ToolFactory wraps."""
+    assert issubclass(MemberNameRefusedError, RetriableError)
+    assert not issubclass(MemberNameRefusedError, RoleNotHireableError)
+
+
+# --- Member descriptions (Story 71.2) ----------------------------------------------------
+#
+# The description is validated in the one hire guard, before any reservation, written to
+# the hired member's config, echoed in the hire result, and read back into the roster from
+# get_member_descriptions() joined on agent_id. The real-orchestrator spec lives in
+# test_team_hire_reservation.py.
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        ("  Braking system x Urban commute  ", "Braking system x Urban commute"),
+        ("a\nb", "a b"),
+        ("a\r\nb", "a b"),
+        ("a\n\nb", "a  b"),  # one space per line break
+        ("a \t b", "a \t b"),  # no other whitespace is collapsed
+        ("x" * 120, "x" * 120),  # the limit itself is allowed
+        (" " + "x" * 120, "x" * 120),  # 121 characters that strip to 120
+        ("x" * 60 + "\r\n" + "x" * 59, "x" * 60 + " " + "x" * 59),  # 121 that fold to 120
+        ("", ""),
+    ],
+)
+def test_a_description_is_stripped_and_folded_on_both_paths(requested: str, stored: str) -> None:
+    """AC 3, 4: the folded text reaches the created config, after a normal reservation."""
+    for via in ("tool", "command"):
+        observer_mock, log = reservation_observer(_developer_catalog())
+        tool = TeamTool()
+        tool.observer(observer_mock)
+
+        if via == "tool":
+            tool.get_tools()[0]([MemberHire(role="Developer", name="@D", description=requested)])
+        else:
+            tool.get_commands()[HireTeamMember]("Developer", "@D", requested)
+
+        config = observer_mock.createActor.call_args.kwargs["config"]
+        assert config.description == stored, via
+        assert log == [("reserve", "@D"), ("createActor", "@D"), ("release", "@D")], via
+
+
+@pytest.mark.parametrize(
+    ("requested", "rule"),
+    [
+        ("x" * 121, "member description is 121 characters; the limit is 120"),
+        ("a\n" + "x" * 120, "member description is 122 characters; the limit is 120"),
+        (42, "member description must be a string"),
+    ],
+)
+def test_a_description_breaking_a_rule_is_refused_before_any_reservation(
+    requested: object, rule: str
+) -> None:
+    """AC 3: a refused description reserves, creates and releases nothing."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(MemberDescriptionRefusedError) as exc_info:
+        tool.get_commands()[HireTeamMember]("Developer", "@D", requested)
+
+    assert isinstance(exc_info.value, RetriableError)
+    assert exc_info.value.rule == rule
+    assert str(exc_info.value) == f"Hire error - {rule}."
+    assert log == []
+    observer_mock.on_hire.assert_not_called()
+
+
+def test_a_hire_without_a_description_overwrites_the_card_default() -> None:
+    """AC 4: a card's config.description belongs to its declared member, not to every hire."""
+    card = AgentCard(
+        agent_class=Mock,
+        description="Developer profile",
+        config=BaseConfig(name="Developer", role="Developer", description="The one lead"),
+        can_be_hired=True,
+    )
+    observer_mock, _ = reservation_observer([card])
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_commands()[HireTeamMember]("Developer", "@D")
+    undescribed = observer_mock.createActor.call_args.kwargs["config"]
+    tool.get_tools()[0]([MemberHire(role="Developer", name="@E", description="Braking")])
+    described = observer_mock.createActor.call_args.kwargs["config"]
+
+    assert undescribed.description == ""
+    assert described.description == "Braking"
+    assert card.config.description == "The one lead"  # the card itself is untouched
+
+
+def test_an_undescribed_hire_result_is_byte_identical() -> None:
+    """AC 5: a call that describes nobody returns exactly what it returned before."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    result = tool.get_tools()[0](
+        [
+            MemberHire(role="Developer", name="@BrakingConnector"),
+            MemberHire(role="Developer", name="@Tester417"),
+        ]
+    )
+
+    assert result == "Members hired: ['@BrakingConnector', '@Tester417']"
+
+
+def test_a_described_hire_is_listed_with_its_folded_description() -> None:
+    """AC 5: ``@Name (description)``, the description as stored; others unchanged."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    result = tool.get_tools()[0](
+        [
+            MemberHire(
+                role="Developer",
+                name="@BrakingConnector",
+                description="  Braking system x\nUrban commute ",
+            ),
+            MemberHire(role="Developer", name="@Tester417"),
+        ]
+    )
+
+    assert result == (
+        "Members hired: ['@BrakingConnector (Braking system x Urban commute)', '@Tester417']"
+    )
+
+
+def test_a_description_refusal_gets_its_own_sentence() -> None:
+    """AC 11: never the missing-card sentence, never a role list, partial prefix kept."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0](
+            [
+                MemberHire(role="Developer", name="@Hired", description="Braking"),
+                MemberHire(role="Developer", name="@Braking", description="x" * 134),
+                MemberHire(role="Nonexistent"),
+            ]
+        )
+
+    assert type(exc_info.value) is RetriableError
+    message = str(exc_info.value)
+    assert message.startswith("Partial success - Members hired: ['@Hired (Braking)']. ")
+    sentences = message.split("Hire errors - ")[1:]
+    assert len(sentences) == 2, message
+    missing, described = sentences
+    assert missing == (
+        "cannot find agent card(s) for role 'Nonexistent'. Hireable roles: ['Developer'] "
+    )
+    assert described == (
+        "member description(s) refused: role 'Developer' (name '@Braking'): "
+        "member description is 134 characters; the limit is 120."
+    )
+
+
+def test_an_unnamed_description_refusal_is_keyed_by_role_alone() -> None:
+    """AC 11: a member hired without a name is keyed by its role, never by ``'None'``."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0]([MemberHire(role="Developer", description="x" * 121)])
+
+    assert type(exc_info.value) is RetriableError
+    assert str(exc_info.value) == (
+        "Hire errors - member description(s) refused: role 'Developer': "
+        "member description is 121 characters; the limit is 120."
+    )
+    assert log == []  # not even a generated name was reserved
+
+
+def test_a_role_refusal_plus_a_description_refusal_is_not_a_role_refusal() -> None:
+    """AC 11: the aggregate is typed only when every failure is a role refusal."""
+    catalog = [
+        hireable_card("Developer", can_be_hired=True),
+        hireable_card("Manager", can_be_hired=False),
+    ]
+    observer_mock, _ = reservation_observer(catalog)
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0](
+            [MemberHire(role="Manager"), MemberHire(role="Developer", description="x" * 121)]
+        )
+
+    assert type(exc_info.value) is RetriableError
+    assert str(exc_info.value) == (
+        "Hire errors - role 'Manager' cannot be hired. Hireable roles: ['Developer'] "
+        "Hire errors - member description(s) refused: role 'Developer': "
+        "member description is 121 characters; the limit is 120."
+    )
+
+
+def _described_team_observer() -> tuple[Mock, ActorAddressProxy, ActorAddressProxy]:
+    """An observer whose team holds one described member and one undescribed one."""
+    observer_mock = mock_observer()
+    braking = create_test_address("@Braking", "Connector")
+    tester = create_test_address("@Tester417", "Tester")
+    orchestrator_mock = observer_mock.proxy_ask.return_value
+    orchestrator_mock.get_team.return_value = [braking, tester]
+    orchestrator_mock.get_member_descriptions.return_value = {
+        braking.agent_id: "Braking system x Urban commute"
+    }
+    return observer_mock, braking, tester
+
+
+def test_the_roster_reads_the_team_before_the_descriptions() -> None:
+    """AC 6: get_team() first, so no member is ever announced before its description."""
+    observer_mock, _, _ = _described_team_observer()
+    orchestrator_mock = observer_mock.proxy_ask.return_value
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_context_states()[0]()
+    tool.get_commands()[GetTeamRoster]()
+
+    reads = [
+        name
+        for name, _args, _kwargs in orchestrator_mock.mock_calls
+        if name in ("get_team", "get_member_descriptions")
+    ]
+    assert reads == ["get_team", "get_member_descriptions"] * 2
+
+
+def test_the_roster_joins_descriptions_on_agent_id() -> None:
+    """AC 6, 7: a member in the answer is described, one absent from it is not."""
+    observer_mock, _, _ = _described_team_observer()
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    state = tool.get_context_states()[0]()
+    rendered = tool.get_commands()[GetTeamRoster]()
+
+    assert isinstance(state, TeamRosterState)
+    assert state.members == [
+        TeamMemberRow(
+            name="@Braking",
+            role="Connector",
+            is_self=False,
+            description="Braking system x Urban commute",
+        ),
+        TeamMemberRow(name="@Tester417", role="Tester", is_self=False),
+    ]
+    assert rendered == (
+        "**Here is the team member list by name (and role):**\n"
+        "@Braking (role: Connector): Braking system x Urban commute\n"
+        "@Tester417 (role: Tester)"
+    )
+
+
+def test_a_description_keyed_by_a_string_id_does_not_join() -> None:
+    """The answer is keyed by UUID, as ``agent_id`` is; a ``str`` key matches nobody."""
+    observer_mock, braking, _ = _described_team_observer()
+    observer_mock.proxy_ask.return_value.get_member_descriptions.return_value = {
+        str(braking.agent_id): "Braking system x Urban commute"
+    }
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    state = tool.get_context_states()[0]()
+
+    assert isinstance(state, TeamRosterState)
+    assert [member.description for member in state.members] == ["", ""]
+
+
+def test_member_description_refused_error_is_retriable() -> None:
+    """The description refusal stays inside the RetriableError hierarchy ToolFactory wraps."""
+    assert issubclass(MemberDescriptionRefusedError, RetriableError)
+    assert not issubclass(MemberDescriptionRefusedError, RoleNotHireableError)
+    assert not issubclass(MemberDescriptionRefusedError, MemberNameRefusedError)

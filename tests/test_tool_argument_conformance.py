@@ -122,6 +122,7 @@ def _permissive_observer(stack: ExitStack) -> object:
     orchestrator = Mock(spec=Orchestrator)
     orchestrator.get_metadata.return_value = None
     orchestrator.get_team.return_value = []
+    orchestrator.get_member_descriptions.return_value = {}  # explicit: the roster joins it
     observer.proxy_ask = Mock(return_value=orchestrator)
     observer.proxy_tell = Mock(return_value=orchestrator)
     return observer

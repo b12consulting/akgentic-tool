@@ -9,13 +9,14 @@ import random
 from collections.abc import Callable
 from typing import Any, cast
 
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from akgentic.core.actor_address import ActorAddress
 from akgentic.core.agent import Akgent
 from akgentic.core.agent_card import AgentCard
 from akgentic.core.agent_config import BaseConfig
 from akgentic.core.orchestrator import Orchestrator
+from akgentic.core.utils.serializer import SerializableBaseModel
 from akgentic.tool.core import (
     COMMAND,
     LLM_CONTEXT,
@@ -28,7 +29,12 @@ from akgentic.tool.core import (
     normalize_system_prompt_to_llm_context,
 )
 from akgentic.tool.core.observer import ToolObserver
-from akgentic.tool.errors import RetriableError, RoleNotHireableError
+from akgentic.tool.errors import (
+    MemberDescriptionRefusedError,
+    MemberNameRefusedError,
+    RetriableError,
+    RoleNotHireableError,
+)
 from akgentic.tool.team.activity import (
     TEAM_ACTIVITY_ACTOR_NAME,
     TEAM_ACTIVITY_ACTOR_ROLE,
@@ -51,9 +57,42 @@ from akgentic.tool.team.state import (
 
 logger = logging.getLogger(__name__)
 
+MEMBER_DESCRIPTION_MAX_CHARS = 120
+"""Longest member description a hire accepts, counted after strip and line-break folding."""
+
+
+# MemberHire is filled in by the LLM through ``hire_members``. It refuses an
+# undeclared key, so a misspelt ``nmae`` gets a retry instead of a silently
+# auto-named member (issue #461). It is an argument, never persisted state.
+class MemberHire(SerializableBaseModel):
+    """One member to hire: a role, and optionally its name and what it is for."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = Field(..., description="Role to hire; it must be marked hireable.")
+    name: str | None = Field(
+        default=None,
+        description=(
+            "Optional name everyone will address the member by, e.g. '@BrakingConnector'. "
+            "'@' is added when missing; it must not start with '#', contain whitespace, "
+            "or be taken already. Omit it for an auto-generated @<Role><Number>."
+        ),
+    )
+    # No max_length here: the one length rule lives in the hire guard, which the
+    # command path (not pydantic-validated) goes through too.
+    description: str = Field(
+        default="",
+        description=(
+            "What this member is for, shown to the whole team in the roster after its "
+            "role, e.g. 'Braking system x Urban commute'. One line of at most "
+            f"{MEMBER_DESCRIPTION_MAX_CHARS} characters; line breaks become spaces. "
+            "It cannot be changed after the hire."
+        ),
+    )
+
 
 class HireTeamMember(BaseToolParam):
-    """Hire new team members by role."""
+    """Hire new team members by role, each optionally named."""
 
     expose: set[Channels] = {TOOL_CALL, COMMAND}
 
@@ -101,31 +140,45 @@ def _hireable_roles(agent_catalog: list[AgentCard]) -> list[str]:
     return sorted(card.role for card in agent_catalog if card.can_be_hired)
 
 
-def _compose_hire_error(
+def _hire_error(
     hired_members: list[str],
     missing_roles: list[str],
     refused_roles: list[str],
+    refused_names: list[tuple[MemberHire, str]],
+    refused_descriptions: list[tuple[MemberHire, str]],
     hireable_roles: list[str],
-) -> str:
-    """Compose the aggregate ``hire_members`` failure message.
+) -> RetriableError:
+    """Build the aggregate ``hire_members`` failure: its message and its type.
 
-    A missing card and a refused role are two different failures and each gets
-    its own sentence: telling the model a live colleague's card "cannot be found"
-    would send it hunting for a role that is right there in the catalog.
+    A missing card, a refused role, a refused name and a refused description are
+    four different failures and each gets its own sentence: telling the model a
+    live colleague's card "cannot be found" would send it hunting for a role that
+    is right there in the catalog, and a refused name or description says nothing
+    about the role at all.
 
-    Both sentences advertise the same list. Every hire failure can prompt only
-    one action — another hire — so a list the model may not hire from would
+    The two role sentences advertise the same list. Every role failure can prompt
+    only one action — another hire — so a list the model may not hire from would
     invite a refused retry, and the two failures would disagree about what it may
-    do next. The roles it cannot hire are in its prompt, marked.
+    do next. The roles it cannot hire are in its prompt, marked. The name and
+    description sentences advertise no roles: the role was fine, the argument must
+    change. A refused description is keyed by role, plus the name when one was given.
+
+    The aggregate is a ``RoleNotHireableError`` only when every failure is a role
+    refusal, so a caller can still tell those apart without parsing the message;
+    any other mix is a plain ``RetriableError``.
 
     Args:
-        hired_members: Names hired before the failures, if any.
+        hired_members: Entries hired before the failures, if any.
         missing_roles: Roles with no card in the catalog.
         refused_roles: Roles whose card forbids hiring.
-        hireable_roles: The hireable roles, for both sentences.
+        refused_names: Each member whose name was refused, with the broken rule.
+        refused_descriptions: Each member whose description was refused, with the
+            broken rule.
+        hireable_roles: The hireable roles, for both role sentences.
 
     Returns:
-        The full message, with the partial-success prefix when anything was hired.
+        The error to raise, its message carrying the partial-success prefix when
+        anything was hired.
     """
     parts: list[str] = []
     if hired_members:
@@ -139,7 +192,116 @@ def _compose_hire_error(
     if refused_roles:
         details = "; ".join([f"role '{role}'" for role in refused_roles])
         parts.append(f"Hire errors - {details} cannot be hired. Hireable roles: {hireable_roles}")
-    return " ".join(parts)
+    if refused_names:
+        details = "; ".join(
+            f"'{member.name}' (role '{member.role}'): {rule}" for member, rule in refused_names
+        )
+        parts.append(f"Hire errors - member name(s) refused: {details}.")
+    if refused_descriptions:
+        details = "; ".join(
+            f"role '{member.role}'"
+            + ("" if member.name is None else f" (name '{member.name}')")
+            + f": {rule}"
+            for member, rule in refused_descriptions
+        )
+        parts.append(f"Hire errors - member description(s) refused: {details}.")
+    message = " ".join(parts)
+    if refused_roles and not (missing_roles or refused_names or refused_descriptions):
+        return RoleNotHireableError(message)
+    return RetriableError(message)
+
+
+def _validated_member_name(name: str) -> str:
+    """Apply the member-name rules to an explicitly requested name (ADR-061 Decision 6).
+
+    In order: strip; refuse an empty name (a bare ``@`` included); refuse a
+    ``#`` prefix, which marks tool actors the roster and recipients exclude;
+    refuse whitespace, since an ``@name`` is matched whole; prefix ``@`` when
+    missing, since a recipient without it is read as a role to hire. Uniqueness
+    is not checked here — the orchestrator's reservation is the only check.
+
+    Args:
+        name: The requested name. Typed ``str``, but the command path is not
+            pydantic-validated, so the type is checked too.
+
+    Returns:
+        The name to reserve, ``@``-prefixed.
+
+    Raises:
+        MemberNameRefusedError: The name breaks a rule; the message names it.
+    """
+    if not isinstance(name, str):
+        raise MemberNameRefusedError("member name must be a string")
+    stripped = name.strip()
+    if stripped in ("", "@"):
+        raise MemberNameRefusedError("member name cannot be empty")
+    if stripped.startswith("#"):
+        raise MemberNameRefusedError(
+            f"member name '{stripped}' cannot start with '#', the prefix of tool actors"
+        )
+    if any(char.isspace() for char in stripped):
+        raise MemberNameRefusedError(f"member name '{stripped}' cannot contain whitespace")
+    return stripped if stripped.startswith("@") else f"@{stripped}"
+
+
+def _validated_member_description(description: str) -> str:
+    """Apply the member-description rules to a hire's description (ADR-061 Decision 3).
+
+    In order: refuse a non-string; strip; fold every line break to one space,
+    since the roster is line-based (``str.splitlines()`` boundaries, so ``\\r\\n``
+    is one break; no other whitespace is collapsed); refuse a result longer than
+    ``MEMBER_DESCRIPTION_MAX_CHARS``. Empty is allowed: the member is undescribed.
+
+    Args:
+        description: The requested description. Typed ``str``, but the command
+            path is not pydantic-validated, so the type is checked too.
+
+    Returns:
+        The description to store on the member's config.
+
+    Raises:
+        MemberDescriptionRefusedError: The description breaks a rule; the message
+            names it, with the limit and the actual length for a long one.
+    """
+    if not isinstance(description, str):
+        raise MemberDescriptionRefusedError("member description must be a string")
+    folded = " ".join(description.strip().splitlines())
+    if len(folded) > MEMBER_DESCRIPTION_MAX_CHARS:
+        raise MemberDescriptionRefusedError(
+            f"member description is {len(folded)} characters; "
+            f"the limit is {MEMBER_DESCRIPTION_MAX_CHARS}"
+        )
+    return folded
+
+
+def _reserve_member_name(orchestrator_proxy: Orchestrator, role: str, requested: str | None) -> str:
+    """Reserve the requested name, or the first free generated one, with the orchestrator.
+
+    The reservation is atomic in the orchestrator (ADR-061 Decision 7), so two
+    concurrent hires can never both hold one name. A refused reservation is
+    never released: release does not check ownership and would free someone
+    else's reservation.
+
+    Args:
+        orchestrator_proxy: Proxy to the orchestrator actor.
+        role: Role being hired, for the generated ``@<Role><100-999>`` name.
+        requested: The validated explicit name, or ``None`` to generate one.
+
+    Returns:
+        The reserved name. The caller releases it once ``createActor`` is done.
+
+    Raises:
+        MemberNameRefusedError: The requested name is taken.
+    """
+    if requested is not None:
+        if not orchestrator_proxy.reserve_member_name(requested):
+            raise MemberNameRefusedError(f"member name '{requested}' is already taken")
+        return requested
+    role_prefix = f"@{role.replace(' ', '')}"
+    suffix = random.randint(100, 999)
+    while not orchestrator_proxy.reserve_member_name(f"{role_prefix}{suffix}"):
+        suffix += 1
+    return f"{role_prefix}{suffix}"
 
 
 def _hire_single_member(
@@ -147,27 +309,33 @@ def _hire_single_member(
     observer: TeamManagementToolObserver,
     role: str,
     name: str | None,
-    existing_names: set[str],
+    description: str = "",
     agent_catalog: list[AgentCard] | None = None,
 ) -> ActorAddress:
-    """Core hire logic for a single member.
+    """Core hire logic for a single member: the one guard both call paths share.
 
     Args:
         orchestrator_proxy: Proxy to the orchestrator actor.
         observer: TeamManagementToolObserver for actor creation and hooks.
         role: Role to hire.
         name: Optional specific name. If None, auto-generated.
-        existing_names: Set of existing member names (for uniqueness).
+        description: What the member is for. Validated, then written to the
+            member's ``config.description`` — always, empty included, so a card's
+            own ``config.description`` never reaches a hired instance.
         agent_catalog: Pre-fetched catalog. If None, fetched from orchestrator.
 
     Returns:
         ActorAddress: Address of the newly hired child actor.
 
     Raises:
-        RetriableError: If no agent card found for the role, or the requested
-            name is not a non-empty unused string.
+        RetriableError: If no agent card found for the role.
         RoleNotHireableError: If the card exists but its ``can_be_hired`` is
             ``False`` — the team does not permit hiring that role.
+        MemberNameRefusedError: If the requested name breaks a naming rule or
+            the orchestrator refuses to reserve it (taken).
+        MemberDescriptionRefusedError: If the description is not a string or is
+            longer than ``MEMBER_DESCRIPTION_MAX_CHARS`` once folded. Checked
+            before the name is reserved, so a refusal reserves and creates nothing.
         ValueError: If agent class is a string (configuration error).
     """
     if agent_catalog is None:
@@ -193,31 +361,20 @@ def _hire_single_member(
     if isinstance(actor_class, str):
         raise ValueError(f"Hire error - agent class for role {role} is a string, not a type.")
 
-    if name is None:
-        role_prefix = f"@{role.replace(' ', '')}"
-        suffix = random.randint(100, 999)
-        child_name = f"{role_prefix}{suffix}"
-        while child_name in existing_names:
-            suffix += 1
-            child_name = f"{role_prefix}{suffix}"
-    else:
-        child_name = name
-        if not isinstance(child_name, str):
-            raise RetriableError("Hire error - member name must be a string.")
-        child_name = child_name.strip()
-        if not child_name:
-            raise RetriableError("Hire error - member name cannot be empty.")
-        if child_name in existing_names:
-            raise RetriableError(
-                f"Hire error - member name '{child_name}' already exists. "
-                "Please choose a unique name."
-            )
-
+    requested = None if name is None else _validated_member_name(name)
+    member_description = _validated_member_description(description)
     agent_card_config = agent_card.get_config_copy()
-    agent_card_config.name = child_name
     agent_card_config.role = role
+    agent_card_config.description = member_description
 
-    child_address = observer.createActor(actor_class, config=agent_card_config)
+    child_name = _reserve_member_name(orchestrator_proxy, role, requested)
+    # Release only after createActor: the member's StartMessage is already in the
+    # orchestrator's inbox by then, ahead of the release, so the name is never free.
+    try:
+        agent_card_config.name = child_name
+        child_address = observer.createActor(actor_class, config=agent_card_config)
+    finally:
+        orchestrator_proxy.release_member_name(child_name)
     observer.on_hire(child_address)
 
     logger.info(f"Hired {role} agent: {child_name} at {child_address}")
@@ -263,6 +420,14 @@ def _build_roster_state(orchestrator_proxy: Orchestrator, self_name: str) -> Tea
     actors never enter the rows, and ``is_self`` is baked in so the renderers
     take no agent argument.
 
+    Each row's description comes from ``get_member_descriptions()`` joined on
+    ``agent_id`` — never from the address, which carries none (ADR-061 Decision 2).
+    The team is read first: ``render_delta`` announces a member once, so a member
+    must never appear before its description does. Every member in the team list
+    had started before the second call, and a description never changes, so the
+    second call has it. A member started between the two calls is in the
+    descriptions only; the join ignores it and the next build lists it, described.
+
     Args:
         orchestrator_proxy: Proxy to the orchestrator actor.
         self_name: The observing agent's own actor name.
@@ -270,11 +435,16 @@ def _build_roster_state(orchestrator_proxy: Orchestrator, self_name: str) -> Tea
     Returns:
         The roster state; empty ``members`` when the team is empty.
     """
+    team = orchestrator_proxy.get_team()
+    descriptions = orchestrator_proxy.get_member_descriptions()
     members = [
         TeamMemberRow(
-            name=member.name, role=member.role, is_self=member.name == self_name
+            name=member.name,
+            role=member.role,
+            is_self=member.name == self_name,
+            description=descriptions.get(member.agent_id, ""),
         )
-        for member in orchestrator_proxy.get_team()
+        for member in team
         if not member.name.startswith("#")  # Exclude tool actors
     ]
     return TeamRosterState(members=members)
@@ -309,7 +479,7 @@ class TeamTool(ToolCard):
     """Team management tool for hiring, firing, and team awareness.
 
     Provides:
-    - hire_members(roles: list[str]) -> str: Hire team members
+    - hire_members(members: list[MemberHire]) -> str: Hire team members, optionally named
     - fire_members(names: list[str]) -> str: Fire team members
     - team_activity() -> TeamActivityReport: Who is mid-handler (opt-in, no summarizer)
     - Team roster context state: Current team composition, delivered as deltas
@@ -484,67 +654,92 @@ class TeamTool(ToolCard):
         orchestrator_proxy = self._orchestrator_proxy
         observer_or_none = self._team_observer_or_none  # bound method -> weak edge to agent
 
-        def hire_members(roles: list[str]) -> str:
-            """Hire multiple new team members with the given roles.
+        def hire_members(members: list[MemberHire]) -> str:
+            """Hire new team members, each with a role, optionally a name and a description.
 
-            Creates new agent actors with specified roles. Names are auto-generated
-            as @<Role><RandomNumber>. Only roles the team marks hireable can be
-            hired; the role list states which those are.
+            Creates one agent actor per member. Only roles the team marks hireable
+            can be hired; the role list states which those are. Give a member a
+            name when you hire one role several times for different jobs, so that
+            everyone can tell them apart (e.g. '@BrakingConnector'); without a name
+            it is auto-generated as @<Role><RandomNumber>. Give it a description
+            saying what it is for (e.g. 'Braking system x Urban commute'): every
+            member reads it in the team roster, after the member's role.
+
+            Name rules: surrounding spaces are stripped and '@' is added when
+            missing; a name must not be empty, start with '#' or contain
+            whitespace, and must not be taken by a member or by another hire in
+            progress. A refused name is reported per member; fix the name and
+            hire that member again.
+
+            Description rules: surrounding spaces are stripped and every line
+            break becomes one space; the result must be at most 120 characters.
+            Empty is allowed. A description cannot be changed after the hire. A
+            refused description is reported per member; shorten it and hire that
+            member again.
 
             Note: Should only be used when explicitly requested by user to prevent
             unnecessary agent proliferation. Do not contact him just to greet.
 
             Args:
-                roles: List of roles to hire (each must be marked hireable)
+                members: Members to hire, each a role (marked hireable), an
+                    optional name and an optional description.
 
             Returns:
-                Confirmation message with hired member names
-                (e.g., 'Members hired: [@Developer123, @Tester456]')
+                Confirmation message with hired member names, each described
+                member followed by its description in parentheses
+                (e.g., 'Members hired: [@BrakingConnector (Braking system), @Tester456]')
             """
             observer = observer_or_none()
             if observer is None:
                 raise RetriableError("Team is shutting down; cannot hire.")
-            if not roles:
-                raise RetriableError("No roles provided. Specify at least one role to hire.")
+            if not members:
+                raise RetriableError("No members provided. Specify at least one member to hire.")
 
             hired_members: list[str] = []
             missing_roles: list[str] = []
             refused_roles: list[str] = []
-            existing_names = {member.name for member in orchestrator_proxy.get_team()}
+            refused_names: list[tuple[MemberHire, str]] = []
+            refused_descriptions: list[tuple[MemberHire, str]] = []
             agent_catalog = orchestrator_proxy.get_agent_catalog()
 
-            for role in roles:
+            for member in members:
                 try:
                     child_address = _hire_single_member(
                         orchestrator_proxy,
                         observer,
-                        role,
-                        None,
-                        existing_names,
+                        member.role,
+                        member.name,
+                        member.description,
                         agent_catalog=agent_catalog,
                     )
-                    existing_names.add(child_address.name)
-                    hired_members.append(child_address.name)
-                # The subclass clause must precede the base one, or it is unreachable.
+                    # The guard accepted it, so this re-applies the one rule, not a copy.
+                    description = _validated_member_description(member.description)
+                    hired_members.append(
+                        f"{child_address.name} ({description})"
+                        if description
+                        else child_address.name
+                    )
+                # Subclass clauses must precede the base one, or they are unreachable.
                 except RoleNotHireableError:
-                    refused_roles.append(role)
-                # A miss-only bucket on this path: it always passes name=None, so
-                # the explicit-name validations _hire_single_member documents cannot
-                # fire here and the miss is the only RetriableError left.
+                    refused_roles.append(member.role)
+                except MemberNameRefusedError as error:
+                    refused_names.append((member, error.rule))
+                except MemberDescriptionRefusedError as error:
+                    refused_descriptions.append((member, error.rule))
                 except RetriableError:
-                    missing_roles.append(role)
+                    missing_roles.append(member.role)
 
-            if not missing_roles and not refused_roles:
+            if not (missing_roles or refused_roles or refused_names or refused_descriptions):
                 return f"Members hired: {hired_members}"
 
-            message = _compose_hire_error(
-                hired_members, missing_roles, refused_roles, _hireable_roles(agent_catalog)
+            raise _hire_error(
+                hired_members,
+                missing_roles,
+                refused_roles,
+                refused_names,
+                refused_descriptions,
+                _hireable_roles(agent_catalog),
             )
-            # Only refusals: keep the typed error, so a caller can still tell the
-            # two failures apart on this path without parsing the message.
-            if refused_roles and not missing_roles:
-                raise RoleNotHireableError(message)
-            raise RetriableError(message)
 
         hire_members.__doc__ = params.format_docstring(hire_members.__doc__)
         return hire_members
@@ -561,15 +756,22 @@ class TeamTool(ToolCard):
         orchestrator_proxy = self._orchestrator_proxy
         observer_or_none = self._team_observer_or_none  # bound method -> weak edge to agent
 
-        def hire_member(role: str, name: str | None = None) -> ActorAddress:
+        def hire_member(role: str, name: str | None = None, description: str = "") -> ActorAddress:
             """Hire a single new team member with the given role.
 
             Creates a new agent actor with the specified role. If no name is
-            provided, one is auto-generated as @<Role><RandomNumber>.
+            provided, one is auto-generated as @<Role><RandomNumber>. A given
+            name is stripped and '@'-prefixed when missing; it is refused when
+            empty, starting with '#', containing whitespace, or already taken.
+            A given description is stripped and its line breaks folded to one
+            space each; it is refused when not a string or longer than 120
+            characters. It is shown in every member's roster and cannot be
+            changed after the hire.
 
             Args:
                 role: Role to hire (must be marked hireable)
-                name: Optional specific name for the member
+                name: Optional name for the member; '@' is added when missing
+                description: Optional one-line description of what the member is for
 
             Returns:
                 Address of the newly hired member.
@@ -577,8 +779,7 @@ class TeamTool(ToolCard):
             observer = observer_or_none()
             if observer is None:
                 raise RetriableError("Team is shutting down; cannot hire.")
-            existing_names = {member.name for member in orchestrator_proxy.get_team()}
-            return _hire_single_member(orchestrator_proxy, observer, role, name, existing_names)
+            return _hire_single_member(orchestrator_proxy, observer, role, name, description)
 
         return hire_member
 
