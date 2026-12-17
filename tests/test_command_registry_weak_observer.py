@@ -60,6 +60,7 @@ def _make_observer() -> Mock:
 
     orchestrator = Mock(spec=Orchestrator)
     orchestrator.reserve_member_name.return_value = True  # explicit: a bare Mock is truthy
+    orchestrator.get_member_descriptions.return_value = {}  # explicit: the roster joins it
     orchestrator.get_team.return_value = [_address("@Manager", "Manager")]
     observer.proxy_ask = Mock(return_value=orchestrator)
     return observer

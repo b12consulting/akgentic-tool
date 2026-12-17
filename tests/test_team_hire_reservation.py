@@ -254,3 +254,26 @@ def test_a_fired_name_can_be_hired_again_after_a_bounded_retry(team: _Team) -> N
 
     assert rehired is not None, "the fired name was never free again"
     assert len(team.members_named("@Rehired")) == 1
+
+
+def test_a_hired_description_reaches_every_roster_folded(team: _Team) -> None:
+    """Story 71.2 AC 10: the description rides on the config into the real roster.
+
+    The roster is the one the tool's provider builds: get_team() joined with the real
+    orchestrator's get_member_descriptions() on agent_id. An undescribed member in the
+    same team renders exactly as it always did.
+    """
+    described = team.hire_member(
+        "Developer", name="Braking", description="  Braking system\nUrban commute  "
+    )
+    team.hire_member("Tester", name="Checker")
+
+    state = team.tool.get_context_states()[0]()
+
+    assert state is not None
+    lines = state.render_full().splitlines()
+    assert "@Braking (role: Developer): Braking system Urban commute" in lines
+    assert "@Checker (role: Tester)" in lines
+    assert team.orchestrator.get_member_descriptions() == {
+        described.agent_id: "Braking system Urban commute"
+    }

@@ -17,7 +17,12 @@ from pydantic import ValidationError
 from pydantic_ai import Tool
 
 from akgentic.tool.core import TOOL_CALL
-from akgentic.tool.errors import MemberNameRefusedError, RetriableError, RoleNotHireableError
+from akgentic.tool.errors import (
+    MemberDescriptionRefusedError,
+    MemberNameRefusedError,
+    RetriableError,
+    RoleNotHireableError,
+)
 from akgentic.tool.team import (
     FireTeamMember,
     GetRoleProfiles,
@@ -25,6 +30,8 @@ from akgentic.tool.team import (
     GetTeamRoster,
     HireTeamMember,
     MemberHire,
+    TeamMemberRow,
+    TeamRosterState,
     TeamTool,
 )
 from akgentic.tool.team.observer import TeamManagementToolObserver
@@ -51,10 +58,13 @@ def _orchestrator_mock() -> Mock:
 
     ``Mock(spec=Orchestrator)`` answers ``reserve_member_name`` with a ``Mock``, which
     is truthy, so every hire would pass without exercising the reservation at all.
+    ``get_member_descriptions`` is explicit for the same reason: the roster joins it,
+    and a ``Mock`` would fail the row's ``str`` field inside a provider that swallows it.
     """
     orchestrator_mock = Mock(spec=Orchestrator)
     orchestrator_mock.reserve_member_name.return_value = True
     orchestrator_mock.release_member_name.return_value = None
+    orchestrator_mock.get_member_descriptions.return_value = {}
     return orchestrator_mock
 
 
@@ -1353,3 +1363,272 @@ def test_member_name_refused_error_is_retriable() -> None:
     """The name refusal stays inside the RetriableError hierarchy ToolFactory wraps."""
     assert issubclass(MemberNameRefusedError, RetriableError)
     assert not issubclass(MemberNameRefusedError, RoleNotHireableError)
+
+
+# --- Member descriptions (Story 71.2) ----------------------------------------------------
+#
+# The description is validated in the one hire guard, before any reservation, written to
+# the hired member's config, echoed in the hire result, and read back into the roster from
+# get_member_descriptions() joined on agent_id. The real-orchestrator spec lives in
+# test_team_hire_reservation.py.
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        ("  Braking system x Urban commute  ", "Braking system x Urban commute"),
+        ("a\nb", "a b"),
+        ("a\r\nb", "a b"),
+        ("a\n\nb", "a  b"),  # one space per line break
+        ("a \t b", "a \t b"),  # no other whitespace is collapsed
+        ("x" * 120, "x" * 120),  # the limit itself is allowed
+        (" " + "x" * 120, "x" * 120),  # 121 characters that strip to 120
+        ("x" * 60 + "\r\n" + "x" * 59, "x" * 60 + " " + "x" * 59),  # 121 that fold to 120
+        ("", ""),
+    ],
+)
+def test_a_description_is_stripped_and_folded_on_both_paths(requested: str, stored: str) -> None:
+    """AC 3, 4: the folded text reaches the created config, after a normal reservation."""
+    for via in ("tool", "command"):
+        observer_mock, log = reservation_observer(_developer_catalog())
+        tool = TeamTool()
+        tool.observer(observer_mock)
+
+        if via == "tool":
+            tool.get_tools()[0]([MemberHire(role="Developer", name="@D", description=requested)])
+        else:
+            tool.get_commands()[HireTeamMember]("Developer", "@D", requested)
+
+        config = observer_mock.createActor.call_args.kwargs["config"]
+        assert config.description == stored, via
+        assert log == [("reserve", "@D"), ("createActor", "@D"), ("release", "@D")], via
+
+
+@pytest.mark.parametrize(
+    ("requested", "rule"),
+    [
+        ("x" * 121, "member description is 121 characters; the limit is 120"),
+        ("a\n" + "x" * 120, "member description is 122 characters; the limit is 120"),
+        (42, "member description must be a string"),
+    ],
+)
+def test_a_description_breaking_a_rule_is_refused_before_any_reservation(
+    requested: object, rule: str
+) -> None:
+    """AC 3: a refused description reserves, creates and releases nothing."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(MemberDescriptionRefusedError) as exc_info:
+        tool.get_commands()[HireTeamMember]("Developer", "@D", requested)
+
+    assert isinstance(exc_info.value, RetriableError)
+    assert exc_info.value.rule == rule
+    assert str(exc_info.value) == f"Hire error - {rule}."
+    assert log == []
+    observer_mock.on_hire.assert_not_called()
+
+
+def test_a_hire_without_a_description_overwrites_the_card_default() -> None:
+    """AC 4: a card's config.description belongs to its declared member, not to every hire."""
+    card = AgentCard(
+        agent_class=Mock,
+        description="Developer profile",
+        config=BaseConfig(name="Developer", role="Developer", description="The one lead"),
+        can_be_hired=True,
+    )
+    observer_mock, _ = reservation_observer([card])
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_commands()[HireTeamMember]("Developer", "@D")
+    undescribed = observer_mock.createActor.call_args.kwargs["config"]
+    tool.get_tools()[0]([MemberHire(role="Developer", name="@E", description="Braking")])
+    described = observer_mock.createActor.call_args.kwargs["config"]
+
+    assert undescribed.description == ""
+    assert described.description == "Braking"
+    assert card.config.description == "The one lead"  # the card itself is untouched
+
+
+def test_an_undescribed_hire_result_is_byte_identical() -> None:
+    """AC 5: a call that describes nobody returns exactly what it returned before."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    result = tool.get_tools()[0](
+        [
+            MemberHire(role="Developer", name="@BrakingConnector"),
+            MemberHire(role="Developer", name="@Tester417"),
+        ]
+    )
+
+    assert result == "Members hired: ['@BrakingConnector', '@Tester417']"
+
+
+def test_a_described_hire_is_listed_with_its_folded_description() -> None:
+    """AC 5: ``@Name (description)``, the description as stored; others unchanged."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    result = tool.get_tools()[0](
+        [
+            MemberHire(
+                role="Developer",
+                name="@BrakingConnector",
+                description="  Braking system x\nUrban commute ",
+            ),
+            MemberHire(role="Developer", name="@Tester417"),
+        ]
+    )
+
+    assert result == (
+        "Members hired: ['@BrakingConnector (Braking system x Urban commute)', '@Tester417']"
+    )
+
+
+def test_a_description_refusal_gets_its_own_sentence() -> None:
+    """AC 11: never the missing-card sentence, never a role list, partial prefix kept."""
+    observer_mock, _ = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0](
+            [
+                MemberHire(role="Developer", name="@Hired", description="Braking"),
+                MemberHire(role="Developer", name="@Braking", description="x" * 134),
+                MemberHire(role="Nonexistent"),
+            ]
+        )
+
+    assert type(exc_info.value) is RetriableError
+    message = str(exc_info.value)
+    assert message.startswith("Partial success - Members hired: ['@Hired (Braking)']. ")
+    sentences = message.split("Hire errors - ")[1:]
+    assert len(sentences) == 2, message
+    missing, described = sentences
+    assert missing == (
+        "cannot find agent card(s) for role 'Nonexistent'. Hireable roles: ['Developer'] "
+    )
+    assert described == (
+        "member description(s) refused: role 'Developer' (name '@Braking'): "
+        "member description is 134 characters; the limit is 120."
+    )
+
+
+def test_an_unnamed_description_refusal_is_keyed_by_role_alone() -> None:
+    """AC 11: a member hired without a name is keyed by its role, never by ``'None'``."""
+    observer_mock, log = reservation_observer(_developer_catalog())
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0]([MemberHire(role="Developer", description="x" * 121)])
+
+    assert type(exc_info.value) is RetriableError
+    assert str(exc_info.value) == (
+        "Hire errors - member description(s) refused: role 'Developer': "
+        "member description is 121 characters; the limit is 120."
+    )
+    assert log == []  # not even a generated name was reserved
+
+
+def test_a_role_refusal_plus_a_description_refusal_is_not_a_role_refusal() -> None:
+    """AC 11: the aggregate is typed only when every failure is a role refusal."""
+    catalog = [
+        hireable_card("Developer", can_be_hired=True),
+        hireable_card("Manager", can_be_hired=False),
+    ]
+    observer_mock, _ = reservation_observer(catalog)
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    with pytest.raises(RetriableError) as exc_info:
+        tool.get_tools()[0](
+            [MemberHire(role="Manager"), MemberHire(role="Developer", description="x" * 121)]
+        )
+
+    assert type(exc_info.value) is RetriableError
+
+
+def _described_team_observer() -> tuple[Mock, ActorAddressProxy, ActorAddressProxy]:
+    """An observer whose team holds one described member and one undescribed one."""
+    observer_mock = mock_observer()
+    braking = create_test_address("@Braking", "Connector")
+    tester = create_test_address("@Tester417", "Tester")
+    orchestrator_mock = observer_mock.proxy_ask.return_value
+    orchestrator_mock.get_team.return_value = [braking, tester]
+    orchestrator_mock.get_member_descriptions.return_value = {
+        braking.agent_id: "Braking system x Urban commute"
+    }
+    return observer_mock, braking, tester
+
+
+def test_the_roster_reads_the_team_before_the_descriptions() -> None:
+    """AC 6: get_team() first, so no member is ever announced before its description."""
+    observer_mock, _, _ = _described_team_observer()
+    orchestrator_mock = observer_mock.proxy_ask.return_value
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    tool.get_context_states()[0]()
+    tool.get_commands()[GetTeamRoster]()
+
+    reads = [
+        name
+        for name, _args, _kwargs in orchestrator_mock.mock_calls
+        if name in ("get_team", "get_member_descriptions")
+    ]
+    assert reads == ["get_team", "get_member_descriptions"] * 2
+
+
+def test_the_roster_joins_descriptions_on_agent_id() -> None:
+    """AC 6, 7: a member in the answer is described, one absent from it is not."""
+    observer_mock, _, _ = _described_team_observer()
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    state = tool.get_context_states()[0]()
+    rendered = tool.get_commands()[GetTeamRoster]()
+
+    assert isinstance(state, TeamRosterState)
+    assert state.members == [
+        TeamMemberRow(
+            name="@Braking",
+            role="Connector",
+            is_self=False,
+            description="Braking system x Urban commute",
+        ),
+        TeamMemberRow(name="@Tester417", role="Tester", is_self=False),
+    ]
+    assert rendered == (
+        "**Here is the team member list by name (and role):**\n"
+        "@Braking (role: Connector): Braking system x Urban commute\n"
+        "@Tester417 (role: Tester)"
+    )
+
+
+def test_a_description_keyed_by_a_string_id_does_not_join() -> None:
+    """The answer is keyed by UUID, as ``agent_id`` is; a ``str`` key matches nobody."""
+    observer_mock, braking, _ = _described_team_observer()
+    observer_mock.proxy_ask.return_value.get_member_descriptions.return_value = {
+        str(braking.agent_id): "Braking system x Urban commute"
+    }
+    tool = TeamTool()
+    tool.observer(observer_mock)
+
+    state = tool.get_context_states()[0]()
+
+    assert isinstance(state, TeamRosterState)
+    assert [member.description for member in state.members] == ["", ""]
+
+
+def test_member_description_refused_error_is_retriable() -> None:
+    """The description refusal stays inside the RetriableError hierarchy ToolFactory wraps."""
+    assert issubclass(MemberDescriptionRefusedError, RetriableError)
+    assert not issubclass(MemberDescriptionRefusedError, RoleNotHireableError)
+    assert not issubclass(MemberDescriptionRefusedError, MemberNameRefusedError)

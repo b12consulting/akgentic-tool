@@ -50,6 +50,24 @@ class MemberNameRefusedError(RetriableError):
         self.rule = rule
 
 
+class MemberDescriptionRefusedError(RetriableError):
+    """Raised when a hire's member description is not a string or is too long.
+
+    The role was fine; the description was not. A plain :class:`RetriableError`
+    would land in ``hire_members``' missing-card bucket and send the model hunting
+    for a role that exists, so the subclass lets the refusal be reported in its own
+    sentence without parsing message text.
+
+    Attributes:
+        rule: The broken rule, worded to stand alone (e.g. ``member description is
+            134 characters; the limit is 120``). The message is ``Hire error - <rule>.``
+    """
+
+    def __init__(self, rule: str) -> None:
+        super().__init__(f"Hire error - {rule}.")
+        self.rule = rule
+
+
 class ToolObserverGone(RuntimeError):  # noqa: N818 — name mirrors CommandNotRecognized precedent
     """A tool callable ran after its owning agent was stopped."""
 

@@ -48,7 +48,7 @@ know about.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `hire_team_members` | `HireTeamMember \| bool` | `True` | `hire_members(members)` on `TOOL_CALL`, `hire_member(role, name=None)` on `COMMAND`. |
+| `hire_team_members` | `HireTeamMember \| bool` | `True` | `hire_members(members)` on `TOOL_CALL`, `hire_member(role, name=None, description="")` on `COMMAND`. |
 | `fire_team_members` | `FireTeamMember \| bool` | `True` | `fire_members(names)` on `TOOL_CALL`, `fire_member(name)` on `COMMAND`. |
 | `get_team_roster` | `GetTeamRoster \| bool` | `True` | The current roster as structured context state on `LLM_CONTEXT`, delivered as per-turn deltas. |
 | `get_role_profiles` | `GetRoleProfiles \| bool` | `True` | The role catalog as structured context state on `LLM_CONTEXT`, delivered as per-turn deltas. |
@@ -66,14 +66,14 @@ know about.
 
 | Channel | Hire | Fire |
 |---|---|---|
-| `TOOL_CALL` | `hire_members(members: list[MemberHire]) -> str` — batch, each member optionally named | `fire_members(names: list[str]) -> str` — batch |
-| `COMMAND` | `hire_member(role: str, name: str \| None = None) -> ActorAddress` | `fire_member(name: str) -> str` |
+| `TOOL_CALL` | `hire_members(members: list[MemberHire]) -> str` — batch, each member optionally named and described | `fire_members(names: list[str]) -> str` — batch |
+| `COMMAND` | `hire_member(role: str, name: str \| None = None, description: str = "") -> ActorAddress` | `fire_member(name: str) -> str` |
 
 The batch variants are what the LLM sees; the singular variants exist for programmatic
 orchestration and for the human `/`-command surface, where naming the new member matters.
 
-**The member list is typed.** Each entry is a `MemberHire` — `role: str` and an optional
-`name: str | None` — and it refuses an undeclared key (`extra="forbid"`), so a misspelt `nmae`
+**The member list is typed.** Each entry is a `MemberHire` — `role: str`, an optional
+`name: str | None` and an optional `description: str` — and it refuses an undeclared key (`extra="forbid"`), so a misspelt `nmae`
 is a validation retry rather than a silently auto-named member. **Breaking change:** the tool
 argument used to be `roles: list[str]`; it is now `members: list[MemberHire]`. A prompt that
 spells out `hire_members(roles=...)` must be rewritten.
@@ -81,7 +81,23 @@ spells out `hire_members(roles=...)` must be rewritten.
 ```python
 hire_members([MemberHire(role="Connector", name="BrakingConnector"), MemberHire(role="Tester")])
 # -> "Members hired: ['@BrakingConnector', '@Tester417']"
+
+hire_members(
+    [
+        MemberHire(
+            role="Connector",
+            name="BrakingConnector",
+            description="Braking system x Urban commute",
+        ),
+        MemberHire(role="Tester"),
+    ]
+)
+# -> "Members hired: ['@BrakingConnector (Braking system x Urban commute)', '@Tester417']"
 ```
+
+A described member is listed as `@Name (description)`; an undescribed one exactly as before, so a
+call that describes nobody returns the same bytes it always did. The partial-success prefix of a
+failed batch lists the same entries.
 
 **Naming.** With no explicit name, a hire is named `@<Role><random 100–999>`, retried upward until
 the orchestrator accepts it. An explicit name goes through four rules, in order: it is stripped,
@@ -91,6 +107,20 @@ refused, since an `@name` is matched whole; and `@` is prefixed when missing, si
 without it is read as a role to hire. `-` stays allowed. The rules live in `_hire_single_member`,
 the single hire guard, so `hire_members` and the `hire_member` command apply them identically.
 Each refusal is a `MemberNameRefusedError` — a `RetriableError` — whose message names the rule.
+
+**Describing.** A description says what the member is for — the job that tells two members of one
+role apart — and every member reads it in its roster. The guard applies three rules, in order,
+after the name rules and before anything is reserved: a description that is not a string is
+refused (the command path is not pydantic-validated); it is stripped and every line break
+(`str.splitlines()` boundaries, so `\r\n` is one) becomes one space, since the roster is
+line-based, while no other whitespace is collapsed; and a result longer than **120** characters is
+refused, the message naming the limit and the actual length. Empty is allowed and means
+undescribed. Each refusal is a `MemberDescriptionRefusedError` — a `RetriableError` — and costs
+nothing: no reservation, no `createActor`. The validated text is written to the hired member's
+`BaseConfig.description`, always, empty included, so a card's own `config.description` (which
+belongs to the single member declared at team start) never reaches a hired instance. It rides on
+the member's `StartMessage` and **cannot be changed after the hire**: a member whose job changes
+is fired and hired again.
 
 **The orchestrator's reservation is the only uniqueness check.** The guard reserves the final name
 with `orchestrator_proxy.reserve_member_name(name)` before `createActor`, and releases it in a
@@ -114,12 +144,15 @@ named `@Taken` hires the first `Dev`, then raises a `RetriableError` whose messa
 (`cannot find agent card(s) for role 'Nonexistent'`) and the refusal (`role 'Boss' cannot be
 hired`) in their own terms, each followed by `Hireable roles: [...]`, and the refused name in a
 third sentence keyed by member (`member name(s) refused: '@Taken' (role 'Dev'): member name
-'@Taken' is already taken.`), with no role list — the role was fine.
+'@Taken' is already taken.`), with no role list — the role was fine. A refused description gets a
+fourth sentence of its own, keyed by role plus the name when one was given and with no role list
+either (`member description(s) refused: role 'Dev' (name '@Braking'): member description is 134
+characters; the limit is 120.`).
 `fire_members` behaves the same way. The model therefore learns both what happened and what to fix.
 
 The aggregate keeps the typed `RoleNotHireableError` only when *every* failure was a role refusal;
-a batch mixing a role refusal with a miss or a name refusal raises the plain `RetriableError`,
-since flattening it would tell the caller a genuine miss was a policy decision.
+a batch mixing a role refusal with a miss, a name refusal or a description refusal raises the plain
+`RetriableError`, since flattening it would tell the caller a genuine miss was a policy decision.
 
 Both tool docstrings carry an explicit note that these should only be used when the user asks —
 hiring is the one capability in the package with an unbounded blast radius.
@@ -182,9 +215,25 @@ on the fire path re-checks liveness before building the proxy, and the per-name 
 | `expose` | `set[Channels]` | `{LLM_CONTEXT, COMMAND}` | Context state, not a tool call. |
 
 On `LLM_CONTEXT` the capability yields a `TeamRosterState` (`team/state.py`) whose
-`render_full()` renders `name (role: X)` per member, marking the calling agent with `- [you]` —
-byte-identical to the historical prompt — and whose deltas report who joined and who left, keyed
-on `(name, role)`. **Tool actors are excluded** — any member whose name starts with `#`. The
+`render_full()` renders `name (role: X)` per member, followed by `: description` for a described
+member, and marks the calling agent with `- [you]` last:
+
+```
+@BrakingConnector (role: Connector): Braking system x Urban commute
+@Lead (role: Coordinator): Urban commute x All - [you]
+@Tester417 (role: Tester)
+```
+
+Its deltas report who joined and who left, through the same member line (`... joined the team.`,
+`... left the team.`), keyed on `(name, role)` — the description is not part of the key, since it
+never changes after a hire. An undescribed member gets no `:` and no trailing text, so a team that
+describes nobody renders byte-identically to the historical prompt and keeps its prompt cache.
+
+The descriptions come from `orchestrator_proxy.get_member_descriptions()` (`agent_id` →
+description of each described current member), joined on `agent_id` with `get_team()`; the
+`ActorAddress` carries none. `get_team()` is read **first**: a member is announced in a delta only
+once, when it joins, so it must never appear in the team list before its description is readable.
+**Tool actors are excluded** — any member whose name starts with `#`. The
 provider returns `None` once the calling agent has stopped (state unavailable, never raises); an
 empty team is a real state rendering `""`. The `/team_members` **command** still returns the same
 rendered string, `""` when the agent has stopped, and `"Cannot get team roster..."` on a logged

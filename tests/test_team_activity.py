@@ -128,6 +128,10 @@ class _FakeOrchestrator:
     def get_team(self) -> list[ActorAddress]:
         return self.team
 
+    def get_member_descriptions(self) -> dict[uuid.UUID, str]:
+        """Nobody here is described; the roster joins this answer on ``agent_id``."""
+        return {}
+
     def reserve_member_name(self, name: str) -> bool:
         """Set semantics, like the real orchestrator: a held name is refused."""
         if name in self.reserved_names or any(member.name == name for member in self.team):
