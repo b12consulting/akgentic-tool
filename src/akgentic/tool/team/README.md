@@ -73,8 +73,9 @@ The batch variants are what the LLM sees; the singular variants exist for progra
 orchestration and for the human `/`-command surface, where naming the new member matters.
 
 **The member list is typed.** Each entry is a `MemberHire` — `role: str`, an optional
-`name: str | None` and an optional `description: str` — and it refuses an undeclared key (`extra="forbid"`), so a misspelt `nmae`
-is a validation retry rather than a silently auto-named member. **Breaking change:** the tool
+`name: str | None` and an optional `description: str` — and it refuses an undeclared key
+(`extra="forbid"`), so a misspelt `nmae` is a validation retry rather than a silently auto-named
+member. **Breaking change:** the tool
 argument used to be `roles: list[str]`; it is now `members: list[MemberHire]`. A prompt that
 spells out `hire_members(roles=...)` must be rewritten.
 

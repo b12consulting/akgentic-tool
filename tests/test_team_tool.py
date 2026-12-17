@@ -1553,6 +1553,11 @@ def test_a_role_refusal_plus_a_description_refusal_is_not_a_role_refusal() -> No
         )
 
     assert type(exc_info.value) is RetriableError
+    assert str(exc_info.value) == (
+        "Hire errors - role 'Manager' cannot be hired. Hireable roles: ['Developer'] "
+        "Hire errors - member description(s) refused: role 'Developer': "
+        "member description is 121 characters; the limit is 120."
+    )
 
 
 def _described_team_observer() -> tuple[Mock, ActorAddressProxy, ActorAddressProxy]:
