@@ -32,6 +32,24 @@ class RoleNotHireableError(RetriableError):
     pass
 
 
+class MemberNameRefusedError(RetriableError):
+    """Raised when a hire's requested member name breaks a naming rule or is taken.
+
+    The role was fine; the name was not. Like :class:`RoleNotHireableError` it
+    stays a :class:`RetriableError`, so the model is asked to retry, and the
+    subclass lets ``hire_members`` report name refusals in their own sentence
+    without parsing message text.
+
+    Attributes:
+        rule: The broken rule, worded to stand alone (e.g. ``member name '@X' is
+            already taken``). The message is ``Hire error - <rule>.``
+    """
+
+    def __init__(self, rule: str) -> None:
+        super().__init__(f"Hire error - {rule}.")
+        self.rule = rule
+
+
 class ToolObserverGone(RuntimeError):  # noqa: N818 — name mirrors CommandNotRecognized precedent
     """A tool callable ran after its owning agent was stopped."""
 

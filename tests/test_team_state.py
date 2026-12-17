@@ -46,6 +46,7 @@ def _mock_observer() -> Mock:
     observer.myAddress = _address("@Manager", "Manager")
 
     orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock.reserve_member_name.return_value = True  # explicit: a bare Mock is truthy
     orchestrator_mock.get_team.return_value = []
     orchestrator_mock.get_agent_catalog.return_value = []
     observer.proxy_ask.return_value = orchestrator_mock

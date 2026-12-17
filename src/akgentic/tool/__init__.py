@@ -33,6 +33,7 @@ from .core.event import (  # noqa: F401
 from .core.observer import ActorToolObserver, ToolObserver, ToolStateCarrier  # noqa: F401
 from .errors import (  # noqa: F401
     CommandNotRecognized,
+    MemberNameRefusedError,
     RetriableError,
     RoleNotHireableError,
     ToolObserverGone,
@@ -73,6 +74,7 @@ __all__ = [
     # Errors
     "RetriableError",
     "RoleNotHireableError",
+    "MemberNameRefusedError",
     "CommandNotRecognized",
     "ToolObserverGone",
     # Events and observers

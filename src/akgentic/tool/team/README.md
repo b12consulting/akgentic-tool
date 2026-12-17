@@ -48,7 +48,7 @@ know about.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `hire_team_members` | `HireTeamMember \| bool` | `True` | `hire_members(roles)` on `TOOL_CALL`, `hire_member(role, name=None)` on `COMMAND`. |
+| `hire_team_members` | `HireTeamMember \| bool` | `True` | `hire_members(members)` on `TOOL_CALL`, `hire_member(role, name=None)` on `COMMAND`. |
 | `fire_team_members` | `FireTeamMember \| bool` | `True` | `fire_members(names)` on `TOOL_CALL`, `fire_member(name)` on `COMMAND`. |
 | `get_team_roster` | `GetTeamRoster \| bool` | `True` | The current roster as structured context state on `LLM_CONTEXT`, delivered as per-turn deltas. |
 | `get_role_profiles` | `GetRoleProfiles \| bool` | `True` | The role catalog as structured context state on `LLM_CONTEXT`, delivered as per-turn deltas. |
@@ -66,42 +66,77 @@ know about.
 
 | Channel | Hire | Fire |
 |---|---|---|
-| `TOOL_CALL` | `hire_members(roles: list[str]) -> str` — batch, auto-named | `fire_members(names: list[str]) -> str` — batch |
+| `TOOL_CALL` | `hire_members(members: list[MemberHire]) -> str` — batch, each member optionally named | `fire_members(names: list[str]) -> str` — batch |
 | `COMMAND` | `hire_member(role: str, name: str \| None = None) -> ActorAddress` | `fire_member(name: str) -> str` |
 
 The batch variants are what the LLM sees; the singular variants exist for programmatic
 orchestration and for the human `/`-command surface, where naming the new member matters.
 
+**The member list is typed.** Each entry is a `MemberHire` — `role: str` and an optional
+`name: str | None` — and it refuses an undeclared key (`extra="forbid"`), so a misspelt `nmae`
+is a validation retry rather than a silently auto-named member. **Breaking change:** the tool
+argument used to be `roles: list[str]`; it is now `members: list[MemberHire]`. A prompt that
+spells out `hire_members(roles=...)` must be rewritten.
+
+```python
+hire_members([MemberHire(role="Connector", name="BrakingConnector"), MemberHire(role="Tester")])
+# -> "Members hired: ['@BrakingConnector', '@Tester417']"
+```
+
 **Naming.** With no explicit name, a hire is named `@<Role><random 100–999>`, retried upward until
-unique. An explicit name is stripped, must be non-empty, and must not collide — each failure is a
-`RetriableError` the model can correct. The role must exist in the orchestrator's agent catalog
+the orchestrator accepts it. An explicit name goes through four rules, in order: it is stripped,
+and an empty result (a bare `@` included) is refused; a name starting with `#` — the prefix of tool
+actors, which the roster and recipient checks exclude — is refused; a name containing whitespace is
+refused, since an `@name` is matched whole; and `@` is prefixed when missing, since a recipient
+without it is read as a role to hire. `-` stays allowed. The rules live in `_hire_single_member`,
+the single hire guard, so `hire_members` and the `hire_member` command apply them identically.
+Each refusal is a `MemberNameRefusedError` — a `RetriableError` — whose message names the rule.
+
+**The orchestrator's reservation is the only uniqueness check.** The guard reserves the final name
+with `orchestrator_proxy.reserve_member_name(name)` before `createActor`, and releases it in a
+`finally` once `createActor` has returned or raised. The orchestrator handles one message at a
+time, so of two concurrent hires of one name — in one call, in two parallel calls, or from two
+agents — exactly one wins. A taken name is a refused reserve: for an explicit name a
+`MemberNameRefusedError` naming it, for a generated name the next suffix. A refused reserve is
+never released, since release does not check ownership. The orchestrator's own name
+(`@Orchestrator`) is always taken. A name freed by a fire may be refused once more on an immediate
+rehire — the member's `StopMessage` reaches the orchestrator asynchronously — and a retry succeeds.
+
+The role must exist in the orchestrator's agent catalog
 **and** its card must carry `can_be_hired`; those are two different failures with two different
 sentences and two different exception types, and both advertise the same list — the hireable roles.
 A role that exists but is not hireable is therefore absent from the error, and present in the role
 catalog the agent already carries, marked `[not hireable]`.
 
-**Partial success is reported, not hidden.** `hire_members(["Dev", "Nonexistent", "Boss"])` hires
-the Dev, then raises a `RetriableError` whose message begins `Partial success - Members hired:
-[...]` and goes on to
-name the missing card (`cannot find agent card(s) for role 'Nonexistent'`) and the refusal
-(`role 'Boss' cannot be hired`) in their own terms, each followed by `Hireable roles: [...]`.
+**Partial success is reported, not hidden.** Hiring a `Dev`, a `Nonexistent`, a `Boss` and a `Dev`
+named `@Taken` hires the first `Dev`, then raises a `RetriableError` whose message begins
+`Partial success - Members hired: [...]` and goes on to name the missing card
+(`cannot find agent card(s) for role 'Nonexistent'`) and the refusal (`role 'Boss' cannot be
+hired`) in their own terms, each followed by `Hireable roles: [...]`, and the refused name in a
+third sentence keyed by member (`member name(s) refused: '@Taken' (role 'Dev'): member name
+'@Taken' is already taken.`), with no role list — the role was fine.
 `fire_members` behaves the same way. The model therefore learns both what happened and what to fix.
 
-The aggregate keeps the typed `RoleNotHireableError` only when *every* failure was a refusal;
-a batch mixing a miss with a refusal raises the plain `RetriableError`, since flattening it would
-tell the caller a genuine miss was a policy decision.
+The aggregate keeps the typed `RoleNotHireableError` only when *every* failure was a role refusal;
+a batch mixing a role refusal with a miss or a name refusal raises the plain `RetriableError`,
+since flattening it would tell the caller a genuine miss was a policy decision.
 
 Both tool docstrings carry an explicit note that these should only be used when the user asks —
 hiring is the one capability in the package with an unbounded blast radius.
 
 #### Hire and fire are not symmetric
 
-They look like a pair, and they are not. Hire creates through the observer; fire stops the member
-directly and lets the member tell the orchestrator.
+They look like a pair, and they are not. Hire reserves a name and creates through the observer;
+fire stops the member directly and lets the member tell the orchestrator.
 
 ```python
-# hire — the orchestrator proxy answers "which class, and is the name free?"
-child_address = observer.createActor(actor_class, config=agent_card_config)
+# hire — the orchestrator proxy answers "which class?" and holds the name across createActor
+if not orchestrator_proxy.reserve_member_name(child_name):
+    raise MemberNameRefusedError(...)  # a generated name tries the next suffix instead
+try:
+    child_address = observer.createActor(actor_class, config=agent_card_config)
+finally:
+    orchestrator_proxy.release_member_name(child_name)
 observer.on_hire(child_address)
 
 # fire — the orchestrator proxy only resolves the name

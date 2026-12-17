@@ -109,6 +109,7 @@ class _FakeOrchestrator:
         self.children_created: list[tuple[type, BaseConfig]] = []
         self.sent_view: _RecordingList | None = None
         self.team: list[ActorAddress] = []
+        self.reserved_names: set[str] = set()
 
     def get_messages(
         self, sender: ActorAddress | None = None, message_type: type | None = None
@@ -126,6 +127,16 @@ class _FakeOrchestrator:
 
     def get_team(self) -> list[ActorAddress]:
         return self.team
+
+    def reserve_member_name(self, name: str) -> bool:
+        """Set semantics, like the real orchestrator: a held name is refused."""
+        if name in self.reserved_names or any(member.name == name for member in self.team):
+            return False
+        self.reserved_names.add(name)
+        return True
+
+    def release_member_name(self, name: str) -> None:
+        self.reserved_names.discard(name)
 
     def getChildrenOrCreate(  # noqa: N802
         self, actor_class: type, config: BaseConfig
@@ -793,8 +804,8 @@ class TestGroupingKey:
         """RED against a name-keyed report.
 
         Both senders are called ``@Dev123`` — the shape a fire followed by a
-        re-hire produces, since ``_hire_single_member`` only rejects a name that
-        collides with a *currently live* member. Grouped by name the two open
+        re-hire produces, since the orchestrator only refuses a name held by a
+        *current* member or a hire in progress. Grouped by name the two open
         handlers collapse into a single row and this assertion fails; grouped by
         ``agent_id`` they stay two.
         """
