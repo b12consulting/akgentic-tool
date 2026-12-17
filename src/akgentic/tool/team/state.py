@@ -94,18 +94,21 @@ class RoleCatalogState(ContextState):
     roles: list[RoleRow]
 
     def render_full(self) -> str:
-        """The whole catalog, one line per role, each marked hireable or not.
+        """The whole catalog as a markdown list, one bullet per role, each marked hireable or not.
 
         A catalog in which nothing is hireable is a legitimate configuration, so
         it renders in full and closes with a sentence saying so rather than
-        being truncated away.
+        being truncated away. That sentence follows a blank line: written straight
+        under the last bullet, markdown would fold it into that bullet.
         """
         if not self.roles:
             return ""
-        lines = [_role_line(row) for row in self.roles]
+        rendered = "**Here is the team role list:**\n" + "\n".join(
+            f"- {_role_line(row)}" for row in self.roles
+        )
         if not any(row.can_be_hired for row in self.roles):
-            lines.append("No role in this list can be hired.")
-        return "**Here is the team role list:**\n" + "\n".join(lines)
+            rendered += "\n\nNo role in this list can be hired."
+        return rendered
 
     def render_delta(self, previous: Self) -> str | None:
         """Roles added, removed, or re-described since ``previous``, keyed on role name.

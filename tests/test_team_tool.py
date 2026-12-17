@@ -416,8 +416,8 @@ def test_team_roles():
     result = profiles_command()
 
     assert "Here is the team role list:" in result
-    assert "Developer: Writes code (Skills: python, testing) [hireable]" in result
-    assert "Tester: Tests code (Skills: selenium, pytest) [not hireable]" in result
+    assert "- Developer: Writes code (Skills: python, testing) [hireable]" in result
+    assert "- Tester: Tests code (Skills: selenium, pytest) [not hireable]" in result
 
 
 def test_team_roles_empty():

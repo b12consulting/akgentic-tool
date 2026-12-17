@@ -228,8 +228,8 @@ def test_catalog_render_full() -> None:
 
     assert state.render_full() == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python, testing) [hireable]\n"
-        "Intern: Learns (Skills: none) [not hireable]"
+        "- Developer: Writes code (Skills: python, testing) [hireable]\n"
+        "- Intern: Learns (Skills: none) [not hireable]"
     )
 
 
@@ -243,8 +243,9 @@ def test_catalog_render_full_with_no_hireable_role_says_so() -> None:
 
     assert rendered == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python) [not hireable]\n"
-        "Intern: Learns (Skills: none) [not hireable]\n"
+        "- Developer: Writes code (Skills: python) [not hireable]\n"
+        "- Intern: Learns (Skills: none) [not hireable]\n"
+        "\n"
         "No role in this list can be hired."
     )
 
@@ -498,7 +499,8 @@ def test_catalog_state_loads_a_payload_written_before_hireability() -> None:
     assert restored.roles[0].can_be_hired is False
     assert restored.render_full() == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python) [not hireable]\n"
+        "- Developer: Writes code (Skills: python) [not hireable]\n"
+        "\n"
         "No role in this list can be hired."
     )
 

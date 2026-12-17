@@ -249,10 +249,10 @@ revalidated onto `LLM_CONTEXT` by the attached `normalize_system_prompt_to_llm_c
 |---|---|---|---|
 | `expose` | `set[Channels]` | `{LLM_CONTEXT, COMMAND}` | |
 
-On `LLM_CONTEXT` the capability yields a `RoleCatalogState` whose `render_full()` renders
-`role: description (Skills: a, b) [hireable]` — or `[not hireable]` — for every `AgentCard` in the
-orchestrator's catalog, and whose deltas report roles added, removed, or re-described, keyed on the
-role name. Same soft-failure behaviour as the roster, and the same persisted-payload normalizer.
+On `LLM_CONTEXT` the capability yields a `RoleCatalogState` whose `render_full()` renders a
+markdown list, one bullet `- role: description (Skills: a, b) [hireable]` — or `[not hireable]` —
+per `AgentCard` in the orchestrator's catalog, and whose deltas report roles added, removed, or
+re-described, keyed on the role name. Same soft-failure behaviour as the roster, and the same persisted-payload normalizer.
 
 **The marker is stated in both directions, on every line.** A line with no marker would be
 indistinguishable from a renderer that forgot one, so `render_full()` and both describing delta
