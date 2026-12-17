@@ -73,7 +73,7 @@ class MemberHire(SerializableBaseModel):
 
 
 class HireTeamMember(BaseToolParam):
-    """Hire new team members by role."""
+    """Hire new team members by role, each optionally named."""
 
     expose: set[Channels] = {TOOL_CALL, COMMAND}
 
@@ -654,13 +654,12 @@ class TeamTool(ToolCard):
 
             Creates a new agent actor with the specified role. If no name is
             provided, one is auto-generated as @<Role><RandomNumber>. A given
-            name follows the same rules as ``hire_members``: stripped,
-            '@'-prefixed when missing, never empty, '#'-prefixed, with
-            whitespace, or taken.
+            name is stripped and '@'-prefixed when missing; it is refused when
+            empty, starting with '#', containing whitespace, or already taken.
 
             Args:
                 role: Role to hire (must be marked hireable)
-                name: Optional specific name for the member
+                name: Optional name for the member; '@' is added when missing
 
             Returns:
                 Address of the newly hired member.

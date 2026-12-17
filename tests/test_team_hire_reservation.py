@@ -239,6 +239,7 @@ def test_a_fired_name_can_be_hired_again_after_a_bounded_retry(team: _Team) -> N
     """AC 10: the ``StopMessage`` lands asynchronously, so the first rehire may be refused.
 
     What is pinned is that a bounded retry succeeds, not that the first attempt does.
+    Only a name refusal is retried: any other failure is a real one and surfaces at once.
     """
     team.hire_member("Developer", name="@Rehired")
     team.fire_member("@Rehired")
@@ -248,7 +249,7 @@ def test_a_fired_name_can_be_hired_again_after_a_bounded_retry(team: _Team) -> N
     while rehired is None and time.monotonic() < deadline:
         try:
             rehired = team.hire_member("Developer", name="@Rehired")
-        except RetriableError:
+        except MemberNameRefusedError:
             time.sleep(0.05)
 
     assert rehired is not None, "the fired name was never free again"
