@@ -357,7 +357,7 @@ def resolve_store_param(value: VectorStoreParam | bool) -> VectorStoreParam | No
 
 
 # ---------------------------------------------------------------------------
-# path_prefix validation — one constant, one sentence, both backends
+# path_prefix and scope validation — one sentence per rule, every backend
 # ---------------------------------------------------------------------------
 
 PATH_PREFIX_WILDCARDS: Final[str] = "*?"
@@ -381,7 +381,23 @@ PATH_PREFIX_REJECTED: Final[str] = (
     "backend and literal characters on the other, so the same filter would mean "
     "two different things. Use a shorter prefix without them."
 )
-"""The one sentence a rejected prefix is refused with, wherever it is refused."""
+"""The one sentence a prefix carrying a wildcard is refused with, wherever it is refused."""
+
+PATH_PREFIX_LEADING_WHITESPACE_REJECTED: Final[str] = (
+    "A path_prefix cannot start with whitespace: the vector backends read a value's leading "
+    "whitespace differently, so the same filter would mean two different things. Pass the "
+    "prefix without it."
+)
+"""The one sentence a prefix starting with whitespace is refused with, wherever it is refused.
+
+Whitespace at the end of a prefix is accepted: every backend matches it as written."""
+
+SCOPE_EDGE_WHITESPACE_REJECTED: Final[str] = (
+    "A scope cannot start or end with whitespace: the vector backends read a value's edge "
+    "whitespace differently, so the same scope would mean two different things. Pass the "
+    "scope without it."
+)
+"""The one sentence a scope starting or ending with whitespace is refused with."""
 
 SEMANTIC_DISABLED: Final[str] = (
     "Semantic search is switched off for this tool (vector_store=False). "
@@ -405,24 +421,71 @@ misconfiguration is not swallowed under a reassuring sentence (ADR-049 Decision 
 """
 
 
-def check_path_prefix(path_prefix: str | None) -> None:
-    """Raise when *path_prefix* carries a character the two backends read differently.
+def path_prefix_refusal(path_prefix: str | None) -> str | None:
+    """The sentence *path_prefix* is refused with, or ``None`` when every backend accepts it.
 
-    Called at the top of ``search()`` and ``remove()`` on **both** backends, which
-    is where the divergence physically lives. Callers that answer an agent rather
-    than a program — ``workspace_rag_search`` — check the same constant and return
-    :data:`PATH_PREFIX_REJECTED` as a sentence instead of raising; the message is
-    the same either way.
+    The one place the prefix rules are read, so a caller that raises
+    (:func:`check_path_prefix`) and a caller that answers an agent in a sentence
+    (``workspace_rag_search``) refuse the same prefixes with the same words.
+
+    Args:
+        path_prefix: The prefix to validate. ``None`` and ``""`` filter nothing
+            and are always accepted.
+
+    Returns:
+        :data:`PATH_PREFIX_REJECTED` when the prefix contains ``*`` or ``?``;
+        :data:`PATH_PREFIX_LEADING_WHITESPACE_REJECTED` when it starts with
+        whitespace, as ``str.lstrip`` reads it (a no-break space counts); otherwise
+        ``None``.
+    """
+    if not path_prefix:
+        return None
+    if any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
+        return PATH_PREFIX_REJECTED
+    if path_prefix != path_prefix.lstrip():
+        return PATH_PREFIX_LEADING_WHITESPACE_REJECTED
+    return None
+
+
+def check_path_prefix(path_prefix: str | None) -> None:
+    """Raise when *path_prefix* carries a character the backends read differently.
+
+    Called at the top of ``search()``, ``keyword_search()`` and ``remove()`` on
+    every backend, which is where the divergence physically lives. Callers that
+    answer an agent rather than a program — ``workspace_rag_search`` — ask
+    :func:`path_prefix_refusal` and return its sentence instead of raising; the
+    message is the same either way.
 
     Args:
         path_prefix: The prefix to validate. ``None`` and ``""`` filter nothing
             and are always accepted.
 
     Raises:
-        ValueError: When the prefix contains ``*`` or ``?``.
+        ValueError: When the prefix contains ``*`` or ``?``, or starts with
+            whitespace.
     """
-    if path_prefix and any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
-        raise ValueError(PATH_PREFIX_REJECTED)
+    refusal = path_prefix_refusal(path_prefix)
+    if refusal is not None:
+        raise ValueError(refusal)
+
+
+def check_scope(scope: str | None) -> None:
+    """Raise when *scope* starts or ends with whitespace, which the backends read differently.
+
+    Called wherever the protocol takes a scope, on every backend: at the top of
+    ``search()``, ``keyword_search()`` and ``remove()``, beside
+    :func:`check_path_prefix`, and in ``add()`` for every entry's ``scope`` before
+    anything is written. Whitespace is read as ``str.strip`` reads it, so a
+    no-break space counts. Whitespace inside a scope is accepted.
+
+    Args:
+        scope: The scope to validate. ``None`` is always accepted.
+
+    Raises:
+        ValueError: When the scope starts or ends with whitespace.
+    """
+    if scope is not None and scope != scope.strip():
+        raise ValueError(SCOPE_EDGE_WHITESPACE_REJECTED)
 
 
 # ---------------------------------------------------------------------------
@@ -438,16 +501,12 @@ this package — ``planning``, ``knowledge_graph`` — holds rows that belong to
 team and keeps its team predicate.
 
 **The declaration is by name, and it lives here rather than on a model, on a
-constructor or in per-instance state.** Three alternatives were weighed:
+constructor or in per-instance state.** Two alternatives were weighed:
 
 - **A field on ``VectorStoreParam``** is catalog-settable, so an author could write
   ``team_scoped: false`` on ``id_planning`` and silently reproduce the
   cross-tenant destruction that ADR-046 exists to prevent, with no error and no
   log line.
-- **A keyword on ``create_collection``, kept per instance**, is vacuous exactly
-  where it is needed: a sweeper builds an administrative backend that has created
-  no collection, so its per-instance map is empty when
-  :meth:`delete_by_team`'s guard has to bite.
 - **A flag on the backend constructor or ``BackendContext``** puts the declaration
   on the *wiring* rather than on the collection, and one backend instance serves
   several collections through the store actor's per-backend cache.
@@ -460,7 +519,7 @@ collection.
 
 Deliberately a ``frozenset`` and deliberately not extensible at runtime: a
 mutable registry anyone may add to is the catalog hazard in another shape, plus
-an import-order trap for a bare sweeper script that imports no consumer. A
+an import-order trap for a script that imports no consumer. A
 third-party shared collection, if ever needed, wants a ``BackendSpec``-style
 registration with the same fail-loud discipline (ADR-049 open item).
 """
@@ -582,8 +641,8 @@ def row_object_id(collection: str, team_id: str | None, tenant: str | None, ref_
     backends, which is the same reason :data:`SHARED_COLLECTIONS` and
     :func:`check_path_prefix` live here.
 
-    The team is still **stamped** on the object either way: filtering and
-    sweeping need it, and only the identity derivation is affected.
+    The team is still **stamped** on the object either way: filtering needs
+    it, and only the identity derivation is affected.
 
     Args:
         collection: The collection the row is written into.
@@ -635,16 +694,22 @@ class VectorQuery(SerializableBaseModel):
 
 
 class SearchHit(SerializableBaseModel):
-    """A single result from a vector similarity search.
+    """A single result from a similarity or a keyword search.
 
     References the source object via ``ref_type`` and ``ref_id`` with the
-    original text and cosine similarity ``score``.
+    original text and a ``score`` whose meaning depends on the search that
+    produced it.
     """
 
     ref_type: str = Field(description="Domain-specific type label for the referenced object")
     ref_id: str = Field(description="Identifier of the referenced object")
     text: str = Field(description="The text that was embedded")
-    score: float = Field(description="Cosine similarity score")
+    score: float = Field(
+        description=(
+            "Cosine similarity for a similarity search. For a keyword search, the "
+            "backend's lexical score, or 1.0 when it has none."
+        )
+    )
     scope: str | None = Field(
         default=None,
         description=(
@@ -670,11 +735,17 @@ class SearchHit(SerializableBaseModel):
 class SearchResult(SerializableBaseModel):
     """Aggregated search response from the vector store.
 
-    Contains the ranked list of ``SearchHit`` items together with collection
-    status metadata.
+    Contains the ``SearchHit`` items together with collection status metadata.
+    Similarity hits are ranked by score; keyword hits are ranked only by a
+    backend that has a lexical score, and come in its own order otherwise.
     """
 
-    hits: list[SearchHit] = Field(description="Ranked search results")
+    hits: list[SearchHit] = Field(
+        description=(
+            "Search results: ranked by score for a similarity search; for a keyword "
+            "search, ranked only when the backend has a lexical score."
+        )
+    )
     status: CollectionStatus = Field(description="Current collection lifecycle state")
 
 
@@ -711,7 +782,9 @@ class VectorStoreService(Protocol):
     """Structural contract for a centralised vector storage backend.
 
     Implementations manage named collections, handle ingestion, removal,
-    and similarity search without exposing backend details.
+    similarity search and keyword search without exposing backend details.
+    A similarity search scores and ranks by cosine similarity; a keyword
+    search's scores and order are backend-specific (see ``SearchHit.score``).
     """
 
     def create_collection(self, name: str, config: VectorStoreParam) -> None:
@@ -720,6 +793,11 @@ class VectorStoreService(Protocol):
         Args:
             name: Unique collection identifier.
             config: Vector store configuration for the collection.
+
+        Raises:
+            ValueError: When the backend cannot bind the collection with this
+                configuration (e.g. an existing collection in a tenancy mode the
+                backend does not speak). Consumers treat it as degraded mode.
         """
         ...
 
@@ -729,6 +807,13 @@ class VectorStoreService(Protocol):
         Args:
             collection: Target collection name.
             entries: List of vector entries to store.
+
+        Raises:
+            ValueError: If the collection has not been created, or when an entry's
+                ``scope`` starts or ends with whitespace — see :func:`check_scope`.
+                A refused entry list writes nothing.
+            RuntimeError: A backend may raise it when it reports entries it
+                failed to write.
         """
         ...
 
@@ -752,8 +837,9 @@ class VectorStoreService(Protocol):
             path_prefix: Restrict removal to entries whose ``path`` starts with this.
 
         Raises:
-            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
-                :func:`check_path_prefix`.
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — or when ``scope``
+                starts or ends with whitespace — see :func:`check_scope`.
         """
         ...
 
@@ -785,8 +871,61 @@ class VectorStoreService(Protocol):
             Search results with hits and collection status.
 
         Raises:
-            ValueError: When ``path_prefix`` contains ``*`` or ``?`` — see
-                :func:`check_path_prefix`.
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — or when ``scope``
+                starts or ends with whitespace — see :func:`check_scope`.
+        """
+        ...
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search a collection for chunks whose stored text carries a query term.
+
+        The lexical counterpart of :meth:`search`, answered by the backend over the
+        text it already stores for every indexed chunk (ADR-063 §1). Every
+        implementation honours this contract:
+
+        - **Matching.** A chunk matches when its stored text carries at least one
+          whitespace-separated term of *query*, case-insensitively. An in-process
+          backend tests a substring; a cluster backend tokenises into words, so
+          ``forecast`` need not match ``forecasting`` there.
+        - **Isolation.** The predicates are exactly those :meth:`search` applies —
+          ``scope``, ``path_prefix`` and the backend's team or tenant isolation —
+          built by the **same** code :meth:`search` uses. :func:`check_path_prefix`,
+          :func:`check_shared_scope` and :func:`check_scope` raise exactly as they
+          do for :meth:`search`.
+        - **No embedding.** It answers when the embedder is down.
+        - **Hits.** :class:`SearchHit` s carrying ``ref_type``, ``ref_id``, ``text``,
+          ``scope``, ``path`` and ``ordinal``, built as :meth:`search` builds them.
+          ``score`` is the backend's lexical score, or ``1.0`` when it has none.
+        - **Blank query.** A query with no terms (``query.split() == []``) answers
+          no hits, and a cluster backend answers it before any client call: an empty
+          lexical query is never sent, because a server's answer to one is not
+          "nothing".
+        - **Collection never created.** It raises as :meth:`search` does.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to entries carrying this ``scope``.
+            path_prefix: Restrict the search to entries whose ``path`` starts with this.
+
+        Returns:
+            Search results with hits and collection status.
+
+        Raises:
+            ValueError: When ``path_prefix`` contains ``*`` or ``?`` or starts with
+                whitespace — see :func:`check_path_prefix` — when ``scope`` starts
+                or ends with whitespace — see :func:`check_scope` — when a shared
+                collection is queried without a scope, or when the collection has
+                not been created.
         """
         ...
 

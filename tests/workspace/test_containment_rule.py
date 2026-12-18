@@ -17,16 +17,15 @@ Three habits run through the specs below:
 - **the planted file is asserted readable first.** ``_hands_back_nothing`` returns
   ``True`` for an empty answer by design, which is the same shape a typo'd fixture
   path produces — so every probe checks its own bait before checking the closure;
-- **the two grep engines are exercised separately.** ``_grep_rg`` refuses a ``..``
-  glob of its own accord and ``_grep_python`` did not, so a suite that only ever ran
-  the first would have called the second's content leak green.
+- **one grep engine, no host dependency.** ``workspace_grep`` searches in-process
+  with Python ``re``, so what these specs pin does not change with whatever
+  binaries the host has installed.
 """
 
 from __future__ import annotations
 
 import ast
 import inspect
-import shutil
 from pathlib import Path
 
 import pytest
@@ -521,31 +520,13 @@ ESCAPING_INCLUDE_GLOBS = [
     "/etc/*",
 ]
 
-GREP_ENGINES = ["python", "rg"]
-"""Both, because containment must not depend on whether ``rg`` is installed."""
-
-
-@pytest.fixture(params=GREP_ENGINES)
-def grep_engine(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Force ``_grep_python`` by hiding ``rg``, or leave the real lookup alone.
-
-    Hiding it is the case that matters: ``rg`` refuses a ``..`` glob on its own
-    account, so a suite that only ever ran the ripgrep leg would have called the
-    Python leg's content leak green.
-    """
-    if request.param == "python":
-        monkeypatch.setattr(read_module.shutil, "which", lambda _name: None)
-    elif shutil.which("rg") is None:
-        pytest.skip("ripgrep is not installed on this host")
-    return str(request.param)
-
 
 class TestTheGrepIncludeGlobObeysTheRule:
-    """``include`` reaches ``rglob`` and then ``read_text`` — a content leak, not a listing."""
+    """``include`` reaches ``rglob`` and then a read — a content leak, not a listing."""
 
     @pytest.mark.parametrize("include", ESCAPING_INCLUDE_GLOBS)
     def test_an_escaping_include_returns_no_content_from_outside_the_tree(
-        self, card: WorkspaceTool, bait: Bait, grep_engine: str, include: str
+        self, card: WorkspaceTool, bait: Bait, include: str
     ) -> None:
         """The records ADR-051 put beside the tree, and any readable file above it."""
         grep = tool_named(card, "workspace_grep")
@@ -555,10 +536,10 @@ class TestTheGrepIncludeGlobObeysTheRule:
         except RetriableError as refusal:
             assert str(refusal) == PERM_ERR_MSG
             return
-        assert _leaks(answer) == [], f"{grep_engine} engine leaked for include={include!r}"
+        assert _leaks(answer) == [], f"leaked for include={include!r}"
 
     def test_an_include_inside_the_tree_still_restricts_the_search(
-        self, card: WorkspaceTool, bait: Bait, grep_engine: str, workspace_tree: Path
+        self, card: WorkspaceTool, bait: Bait, workspace_tree: Path
     ) -> None:
         """The capability keeps working: the rule refuses escapes, not globs."""
         (workspace_tree / "kept.py").write_text("SECRET inside\n", encoding="utf-8")
@@ -568,38 +549,6 @@ class TestTheGrepIncludeGlobObeysTheRule:
 
         assert "kept.py" in answer
         assert "skipped.md" not in answer
-
-    def test_the_two_engines_agree_on_an_escaping_include(
-        self, card: WorkspaceTool, bait: Bait, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Whatever the answer is, it is the same one with and without ``rg``.
-
-        **Skipped rather than run when ``rg`` is absent.** Without the skip this
-        spec still passes on such a host — ``with_rg`` resolves to the Python
-        engine too, so it compares that engine with itself and proves nothing
-        while its name says otherwise. That is the failure mode the whole module
-        is written against: a check narrowed until it agrees. The sibling specs
-        skip loudly through ``grep_engine``; this one has to say so itself,
-        because it drives both engines from inside one test rather than through
-        that fixture.
-        """
-        if shutil.which("rg") is None:
-            pytest.skip("ripgrep is not installed on this host — the comparison would be vacuous")
-        grep = tool_named(card, "workspace_grep")
-        include = f"../{META_LEAF}/rag/*.yaml"
-
-        def answer_of() -> str:
-            try:
-                return str(grep(SECRET_RE, "", include))
-            except RetriableError as refusal:
-                return f"refused: {refusal}"
-
-        with_rg = answer_of()
-        monkeypatch.setattr(read_module.shutil, "which", lambda _name: None)
-        without_rg = answer_of()
-
-        assert with_rg == without_rg
-        assert _leaks(with_rg) == []
 
 
 ##

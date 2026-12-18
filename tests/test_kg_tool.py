@@ -22,6 +22,8 @@ import pytest
 from akgentic.core.actor_address import ActorAddress
 from akgentic.core.agent import AkgentType
 from akgentic.core.orchestrator import Orchestrator
+from pydantic import ValidationError
+from pydantic_ai import ModelRetry, Tool
 
 from akgentic.tool.core import (
     COMMAND,
@@ -33,8 +35,9 @@ from akgentic.tool.core import (
     ToolState,
     _resolve,
 )
-from akgentic.tool.core.event import CommandArg
+from akgentic.tool.core.event import CommandArg, ToolStateEvent
 from akgentic.tool.core.observer import ActorToolObserver
+from akgentic.tool.errors import RetriableError
 from akgentic.tool.knowledge_graph.kg_actor import (
     KG_ACTOR_NAME,
     KG_ACTOR_ROLE,
@@ -1347,3 +1350,96 @@ class TestTheSearchGraphCommandTakesText:
         hints = typing.get_type_hints(search_tool)
         assert hints == {"query": SearchQuery, "return": str}
         assert "Prefer hybrid." in (search_tool.__doc__ or "")
+
+
+# ---------------------------------------------------------------------------
+# Story 67.1 (issue #461): update_graph refuses what it does not declare
+# ---------------------------------------------------------------------------
+
+_REQUEST = {"message_type": "response", "recipient": "@X", "message": "..."}
+_ENTITY = {"name": "Alice", "entity_type": "Person", "description": "Engineer"}
+
+
+class TestUpdateGraphRefusesWhatItDoesNotDeclare:
+    """A request list, an undeclared key or an empty call never returns ``"Done"``."""
+
+    def _wire(self) -> tuple[Callable[..., Any], KnowledgeGraphActor, list[object]]:
+        """Return the wrapped ``update_graph`` the agent receives, its actor and its events."""
+        observer = MockActorToolObserver()
+        actor = observer.setup_kg_actor()
+        captured: list[object] = []
+        actor.notify_event = MagicMock(side_effect=captured.append)  # type: ignore[method-assign]
+        factory = ToolFactory([KnowledgeGraphTool()], observer=observer, retry_exception=ModelRetry)
+        update_fn = next(t for t in factory.get_tools() if t.__name__ == "update_graph")
+        self._observer = observer  # the card holds its observer weakly
+        return update_fn, actor, captured
+
+    @staticmethod
+    def _validate(fn: Callable[..., Any], payload: dict[str, object]) -> dict[str, Any]:
+        """Validate *payload* exactly as pydantic-ai does before calling the tool."""
+        validated: dict[str, Any] = Tool(fn).function_schema.validator.validate_python(payload)
+        return validated
+
+    def test_the_empty_call_raises_retriable_error_when_called_bare(self) -> None:
+        observer = MockActorToolObserver()
+        actor = observer.setup_kg_actor()
+        tool = KnowledgeGraphTool()
+        tool.observer(observer)
+        update_fn = next(t for t in tool.get_tools() if t.__name__ == "update_graph")
+        actor.update_graph = MagicMock()  # type: ignore[method-assign]
+
+        with pytest.raises(RetriableError) as excinfo:
+            update_fn(ManageGraph())
+
+        message = str(excinfo.value)
+        for operation in (
+            "create_entities",
+            "update_entities",
+            "delete_entities",
+            "create_relations",
+            "delete_relations",
+        ):
+            assert operation in message
+        assert "final answer" in message
+        actor.update_graph.assert_not_called()
+
+    def test_the_empty_call_raises_the_configured_retry_exception(self) -> None:
+        update_fn, actor, captured = self._wire()
+        spy = MagicMock(wraps=actor.update_graph)
+        actor.update_graph = spy  # type: ignore[method-assign]
+
+        validated = self._validate(update_fn, {})
+        with pytest.raises(ModelRetry, match="received no operation"):
+            update_fn(**validated)
+
+        spy.assert_not_called()
+        assert captured == []
+
+    def test_a_request_list_alone_is_refused(self) -> None:
+        update_fn, actor, captured = self._wire()
+
+        with pytest.raises(ValidationError):
+            self._validate(update_fn, {"messages": [_REQUEST]})
+
+        assert actor.state.knowledge_graph.entities == []
+        assert captured == []
+
+    def test_a_request_list_next_to_a_valid_item_is_refused_whole(self) -> None:
+        update_fn, actor, captured = self._wire()
+
+        with pytest.raises(ValidationError):
+            self._validate(update_fn, {"create_entities": [_ENTITY], "messages": [_REQUEST]})
+
+        assert actor.state.knowledge_graph.entities == []
+        assert captured == []
+
+    def test_a_valid_payload_returns_done_and_emits_one_event(self) -> None:
+        update_fn, actor, captured = self._wire()
+
+        validated = self._validate(update_fn, {"create_entities": [_ENTITY]})
+        assert isinstance(validated["update"], ManageGraph)
+
+        assert update_fn(**validated) == "Done"
+        assert [e.name for e in actor.state.knowledge_graph.entities] == ["Alice"]
+        assert len(captured) == 1
+        assert isinstance(captured[0], ToolStateEvent)

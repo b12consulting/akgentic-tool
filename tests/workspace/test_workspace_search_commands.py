@@ -40,6 +40,7 @@ from tests.workspace.conftest import (
     FakeActorToolObserver,
     FakeOrchestratorProxy,
     read,
+    seed_store_chunk,
     tool_named,
 )
 
@@ -75,9 +76,14 @@ def _bind(orchestrator_proxy: FakeOrchestratorProxy, **fields: Any) -> Workspace
     return card
 
 
-def _seed_index(path: str = "invoice.md") -> None:
-    """One fully indexed record on disk, so the keyword leg has a chunk to hit."""
+def _seed_index(card: WorkspaceTool, path: str = "invoice.md") -> None:
+    """One fully indexed file: its chunk in *card*'s store, its record on disk.
+
+    The keyword leg asks the store for the chunk, and the hit is located in the
+    record.
+    """
     sha = content_sha(_BODY.encode("utf-8"))
+    seed_store_chunk(card, path, _BODY, chunk_id(WORKSPACE_PATH, path, sha, 0))
     YamlDocumentStore().put_document(
         WORKSPACE_PATH,
         DocumentEntry(
@@ -269,8 +275,8 @@ class TestGrep:
     def test_the_command_is_byte_equal_to_the_tool(
         self, wired_card: WorkspaceTool, workspace_tree: Path
     ) -> None:
-        # One matching file: ``rg`` searches files in parallel, so the order
-        # *across* files is the engine's and is not this spec's to pin.
+        # One matching file: the order *across* files (newest first, ties by
+        # path) is pinned in ``test_grep_contract.py``, not here.
         populate(workspace_tree, {"src/a.txt": "TODO one\nnope\nTODO two\n", "b.md": "done\n"})
         expected = tool_named(wired_card, "workspace_grep")("TODO")
         assert run(wired_card, "/workspace_grep TODO") == expected
@@ -285,7 +291,10 @@ class TestGrep:
         card = _bind(orchestrator_proxy, workspace_grep=WorkspaceGrep(max_results=1))
         expected = tool_named(card, "workspace_grep")("TODO")
         assert run(card, "/workspace_grep TODO") == expected
-        assert expected == "src/a.txt:1: TODO one"
+        assert expected == (
+            "src/a.txt:1: TODO one\n"
+            "[... truncated: showing first 1 matches; narrow pattern, path or include ...]"
+        )
 
     def test_a_single_quoted_backslash_survives_the_registrys_shlex(
         self, wired_card: WorkspaceTool, workspace_tree: Path
@@ -404,7 +413,7 @@ class TestRagSearchCommand:
     def test_the_hits_are_rendered_for_the_human(
         self, search_card: WorkspaceTool, workspace_tree: Path
     ) -> None:
-        _seed_index()
+        _seed_index(search_card)
         rendered = str(run(search_card, "/workspace_rag_search payment"))
         assert rendered.startswith("1. invoice.md")
         assert "(keyword)" in rendered
@@ -413,7 +422,7 @@ class TestRagSearchCommand:
     def test_the_tool_still_returns_the_model(
         self, search_card: WorkspaceTool, workspace_tree: Path
     ) -> None:
-        _seed_index()
+        _seed_index(search_card)
         answer = tool_named(search_card, "workspace_rag_search")("payment")
         assert isinstance(answer, RagSearchResult)
         assert [hit.path for hit in answer.hits] == ["invoice.md"]
@@ -497,7 +506,7 @@ class TestNoObservations:
         self, search_card: WorkspaceTool, workspace_tree: Path, text: str
     ) -> None:
         populate(workspace_tree, {"a.md": "alpha\n", "docs/d.md": "delta\n"})
-        _seed_index()
+        _seed_index(search_card)
         read(search_card, "a.md")
         before = dict(search_card._observations)
 

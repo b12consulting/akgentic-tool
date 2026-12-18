@@ -8,6 +8,7 @@ Vectors are provided externally (no Weaviate-side vectoriser).
 from __future__ import annotations
 
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, Final
 
 from akgentic.tool.vector_store.client import ClusterKey, get_client
@@ -18,6 +19,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
     collection_is_team_scoped,
     row_object_id,
@@ -25,9 +27,12 @@ from akgentic.tool.vector_store.protocol import (
 from akgentic.tool.vector_store.registry import BackendContext, BackendSpec, register_backend
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import weaviate
     import weaviate.collections
     from weaviate.collections.classes.filters import FilterReturn
+    from weaviate.outputs.config import CollectionConfig
 
     from akgentic.tool.vector_store.vector import VectorEntry
 
@@ -46,6 +51,9 @@ WEAVIATE_MISSING_MESSAGE: Final[str] = (
     "Install with: pip install akgentic-tool[weaviate]"
 )
 """The ``ImportError`` text raised when ``weaviate-client`` is not installed."""
+
+DEFAULT_TENANT: Final[str] = "default"
+"""The tenant a card that names no ``tenant`` binds under; every class is multi-tenant."""
 
 
 def _check_weaviate_dependencies() -> None:
@@ -101,9 +109,8 @@ def _connect_weaviate(key: ClusterKey) -> weaviate.WeaviateClient:
 def _weaviate_client(url: str, api_key: str | None = None) -> weaviate.WeaviateClient:
     """Return the process's shared client for the cluster *url* names.
 
-    The one entry point its callers use — the registered factory and a sweeper
-    built by hand — so the key's shape and the connect keyword set are written
-    once.
+    The one entry point the registered factory uses, so the key's shape and the
+    connect keyword set are written once.
 
     Args:
         url: Cluster URL, e.g. ``http://localhost:8080``.
@@ -120,8 +127,7 @@ TEAM_ID_PROPERTY: str = "team_id"
 
 Stamped on ingest and read back as a predicate on every query this backend
 issues: ``search`` and ``remove`` are restricted to the objects of their own
-team, and ``delete_by_team`` reaps another team's on request. It is never
-surfaced on a ``SearchHit``.
+team. It is never surfaced on a ``SearchHit``.
 
 Collection names are module constants, so every team on a cluster shares the
 same collections — this property is the only thing on a Weaviate object that
@@ -138,8 +144,10 @@ share a collection without ever meeting in a result set.
 
 Stamped only when the entry sets it, so an entry from planning or the knowledge graph
 writes exactly the properties it wrote before this existed — and provokes no
-auto-schema change on the ``Planning`` and ``Knowledge_graph`` classes, which were
-created before the property and are never backfilled.
+auto-schema change on a ``Planning`` or ``Knowledge_graph`` class created before the
+property. Nothing backfills such a class on write; the migration command
+(``backends/weaviate_migrate.py``) rebuilds it through :func:`create_class`, which
+declares ``scope`` and ``path`` on it, as on every class it creates.
 """
 
 PATH_PROPERTY: str = "path"
@@ -151,6 +159,112 @@ ORDINAL_PROPERTY: str = "ordinal"
 """Schema property carrying a chunk's position within its source.
 
 Returned on a hit for ordering reassembly; never filtered on. Stamped only when set."""
+
+FILTER_PROPERTIES: Final[tuple[str, ...]] = (
+    "ref_type",
+    "ref_id",
+    TEAM_ID_PROPERTY,
+    SCOPE_PROPERTY,
+    PATH_PROPERTY,
+)
+"""Every property a query filters on, each declared with field tokenisation so that a filter
+on it matches whole values.
+
+The one list the schema (:func:`create_class`), the bind check
+(:func:`outdated_filter_properties`) and the migration command all read."""
+
+_SIGNATURE_PROPERTIES: Final[tuple[str, ...]] = ("ref_type", "ref_id", TEAM_ID_PROPERTY)
+"""The properties every class this backend writes to declares.
+
+A class missing one of them is not this backend's, and the bind check and the migration
+command leave it alone."""
+
+MIGRATE_COMMAND: Final[str] = "python -m akgentic.tool.vector_store.backends.weaviate_migrate"
+"""The command that rebuilds a class created by an older version of this backend."""
+
+_OUTDATED_CLASS_WARNING: Final[str] = (
+    "Weaviate class '%s' was created by an older version of this backend. "
+    "Migrate it with: %s --url <cluster-url> --collection %s"
+)
+
+_warned_classes: set[str] = set()
+"""The classes this process has already logged :data:`_OUTDATED_CLASS_WARNING` for."""
+
+_warned_classes_lock = threading.Lock()
+
+
+def create_class(client: weaviate.WeaviateClient, name: str) -> None:
+    """Create the multi-tenant class *name* with this backend's schema.
+
+    **The only place a class schema is declared.** :meth:`WeaviateBackend.create_collection`
+    creates through it and so does the migration command, so a class rebuilt by the
+    command and one created by a bind cannot differ.
+
+    Every name in :data:`FILTER_PROPERTIES` is ``TEXT`` declared with field tokenisation;
+    ``text`` keeps the server default, which keyword search needs; ``ordinal`` is an
+    ``INT``. The class carries one self-provided named vector, ``default``, and is
+    multi-tenant. No tenant is created.
+
+    Args:
+        client: The connected client.
+        name: The class to create.
+    """
+    from weaviate.classes.config import Configure, DataType, Property, Tokenization
+
+    client.collections.create(
+        name=name,
+        vector_config=Configure.Vectors.self_provided(),
+        properties=[
+            *(
+                Property(name=prop, data_type=DataType.TEXT, tokenization=Tokenization.FIELD)
+                for prop in FILTER_PROPERTIES
+            ),
+            Property(name="text", data_type=DataType.TEXT),
+            Property(name=ORDINAL_PROPERTY, data_type=DataType.INT),
+        ],
+        multi_tenancy_config=Configure.multi_tenancy(enabled=True),
+    )
+
+
+def outdated_filter_properties(config: CollectionConfig) -> tuple[str, ...]:
+    """The :data:`FILTER_PROPERTIES` a class declares without field tokenisation.
+
+    **The one rule the bind warning and the migration command's selection share**, so a
+    class that warns at bind is a class the command selects. A name the class does not
+    declare is not reported, so a class created before ``scope`` and ``path`` existed
+    reports the filter properties it has. A class that is not this backend's (see
+    :data:`_SIGNATURE_PROPERTIES`) reports nothing.
+
+    Args:
+        config: The class config, as ``collection.config.get()`` returns it.
+
+    Returns:
+        The names, in :data:`FILTER_PROPERTIES` order; empty when there is nothing to
+        migrate.
+    """
+    from weaviate.classes.config import Tokenization
+
+    declared = {prop.name: prop.tokenization for prop in config.properties}
+    if not all(name in declared for name in _SIGNATURE_PROPERTIES):
+        return ()
+    return tuple(
+        name
+        for name in FILTER_PROPERTIES
+        if name in declared and declared[name] != Tokenization.FIELD
+    )
+
+
+def _warn_outdated_once(name: str) -> None:
+    """Log the migration WARNING for class *name*, once per process.
+
+    Every backend in a process binds the same class names, so without the set each team's
+    bind would repeat the line.
+    """
+    with _warned_classes_lock:
+        if name in _warned_classes:
+            return
+        _warned_classes.add(name)
+    logger.warning(_OUTDATED_CLASS_WARNING, name, MIGRATE_COMMAND, name)
 
 
 def _optional_str(value: object) -> str | None:
@@ -168,6 +282,24 @@ def _optional_str(value: object) -> str | None:
     return None if value is None else str(value)
 
 
+def _hit_of(props: Mapping[str, object], score: float) -> SearchHit:
+    """The :class:`SearchHit` one returned object's *props* answer as, scored *score*.
+
+    The one place an object's properties become a hit, so a similarity hit and a
+    keyword hit read the same properties the same way.
+    """
+    ordinal = props.get(ORDINAL_PROPERTY)
+    return SearchHit(
+        ref_type=str(props.get("ref_type", "")),
+        ref_id=str(props.get("ref_id", "")),
+        text=str(props.get("text", "")),
+        score=score,
+        scope=_optional_str(props.get(SCOPE_PROPERTY)),
+        path=_optional_str(props.get(PATH_PROPERTY)),
+        ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # WeaviateBackend
 # ---------------------------------------------------------------------------
@@ -181,128 +313,147 @@ class WeaviateBackend:
     Weaviate client, not a connection of its own. The client is obtained from
     :func:`akgentic.tool.vector_store.client.get_client` — one per cluster per
     process — and closed by ``close_all()`` at process exit, never by a backend.
-    What a backend owns is its scope (``tenant``, ``team_id``) and its own
-    created-collections bookkeeping. It satisfies the ``VectorStoreService``
-    protocol structurally.
+    What a backend owns is its team and its own bookkeeping: the collections it
+    bound, the tenant each was bound under, and their handles. It satisfies the
+    ``VectorStoreService`` protocol structurally.
 
     **The backend is team-scoped by construction.** Every query it issues
     carries a predicate on ``team_id``: ``search`` sees only its own team's
     objects, and ``remove`` deletes only its own team's. The boundary lives
     here rather than on ``VectorStoreService`` precisely so that no caller has
-    to pass a team and no caller can forget one (ADR-046 §D1). The two cleanup
-    primitives — ``delete_by_team`` and ``list_collections`` — cross the
-    boundary deliberately and say so in their signatures.
+    to pass a team and no caller can forget one (ADR-046 §D1).
+
+    **Every class is multi-tenant.** The tenant comes from the card
+    (``VectorStoreParam.tenant``), or is :data:`DEFAULT_TENANT` when the card
+    names none, and is recorded per collection at bind.
 
     Args:
         client: The connected ``weaviate.WeaviateClient`` for the cluster, from
             ``get_client(url, api_key)``. The backend never connects and never
             closes it.
-        tenant: Optional default tenant ID for multi-tenancy.
         team_id: Owning team id. Stamped onto every object written through this
             backend, part of every object's id, and used as the filter on every
             object it reads or removes on a team-scoped collection. **Required to
             query a team-scoped collection:** ``search`` and ``remove`` there
             raise ``ValueError`` without one, rather than inventing an identity
-            for the caller. It is omitted by a consumer with no team of its own —
-            the hosted workspace, whose shared collection is bounded by ``scope``
-            and whose objects stamp ``""`` — and to build an administrative
-            backend for ``list_collections`` and ``delete_by_team``, neither of
-            which needs a team.
+            for the caller. Every consumer passes its real team; only a
+            hand-built backend omits it, and its objects stamp ``""``.
     """
 
-    def __init__(
-        self,
-        client: weaviate.WeaviateClient,
-        tenant: str | None = None,
-        team_id: str | None = None,
-    ) -> None:
+    def __init__(self, client: weaviate.WeaviateClient, team_id: str | None = None) -> None:
         _check_weaviate_dependencies()
 
         self._client: weaviate.WeaviateClient = client
-        self._tenant = tenant
         self._team_id = team_id
-        self._collections_created: set[str] = set()
         self._collection_tenants: dict[str, str] = {}
-        self._collection_handles: dict[tuple[str, str | None], weaviate.collections.Collection] = {}
+        self._collection_handles: dict[str, weaviate.collections.Collection] = {}
 
     # ------------------------------------------------------------------
     # VectorStoreService protocol methods
     # ------------------------------------------------------------------
 
     def create_collection(self, name: str, config: VectorStoreParam) -> None:
-        """Create a named Weaviate collection. No-op if it already exists.
+        """Bind a named Weaviate collection under the card's tenant, creating it if absent.
 
-        When multi-tenancy is enabled (``self._tenant`` or ``config.tenant``
-        is set), the collection is created with multi-tenancy and the tenant
-        is provisioned.
+        The tenant is ``config.tenant``, or :data:`DEFAULT_TENANT` when the card
+        names none. A new class is created by :func:`create_class` and the tenant is
+        provisioned. An existing multi-tenant class is bound under the tenant,
+        which is provisioned if absent. An existing plain class is refused; see
+        :meth:`_bind_existing`.
+
+        A new class gets one self-provided *named* vector, ``default``. A class
+        created before that holds the legacy unnamed vector; :meth:`add` and
+        :meth:`search` name no vector, which both shapes accept.
+
+        The bind fetches one base handle and caches its tenanted handle for
+        :meth:`_get_collection`: every ``collections.get`` or ``with_tenant`` call
+        builds a ``Collection`` whose thread pool is never shut down.
 
         Args:
             name: Unique collection identifier.
             config: Collection configuration.
+
+        Raises:
+            ValueError: When the class already exists and is plain (not
+                multi-tenant). The collection is then left unbound.
         """
-        from weaviate.classes.config import Configure, DataType, Property
         from weaviate.classes.tenants import Tenant
 
-        tenant = getattr(config, "tenant", None) or self._tenant
-
+        tenant = config.tenant or DEFAULT_TENANT
         if self._client.collections.exists(name):
-            self._collections_created.add(name)
-            if tenant:
-                self._collection_tenants[name] = tenant
-                try:
-                    collection = self._client.collections.get(name)
-                    collection.tenants.create([Tenant(name=tenant)])
-                except Exception:  # noqa: BLE001
-                    logger.debug(
-                        "Tenant '%s' may already exist on collection '%s'",
-                        tenant,
-                        name,
-                    )
-            return
+            base = self._bind_existing(name, tenant)
+        else:
+            create_class(self._client, name)
+            base = self._client.collections.get(name)
+            base.tenants.create([Tenant(name=tenant)])
 
-        properties = [
-            Property(name="ref_type", data_type=DataType.TEXT),
-            Property(name="ref_id", data_type=DataType.TEXT),
-            Property(name="text", data_type=DataType.TEXT),
-            Property(name=TEAM_ID_PROPERTY, data_type=DataType.TEXT),
-            Property(name=SCOPE_PROPERTY, data_type=DataType.TEXT),
-            Property(name=PATH_PROPERTY, data_type=DataType.TEXT),
-            Property(name=ORDINAL_PROPERTY, data_type=DataType.INT),
-        ]
-        mt_config = Configure.multi_tenancy(enabled=True) if tenant else None
+        self._collection_tenants[name] = tenant
+        self._collection_handles[name] = base.with_tenant(tenant)
 
-        self._client.collections.create(
-            name=name,
-            vectorizer_config=Configure.Vectorizer.none(),
-            properties=properties,
-            multi_tenancy_config=mt_config,
-        )
-        self._collections_created.add(name)
+    def _bind_existing(self, name: str, tenant: str) -> weaviate.collections.Collection:
+        """Return an existing class's base handle, refusing a plain class.
 
-        # Create the tenant after multi-tenant collection is created
-        if tenant:
-            self._collection_tenants[name] = tenant
-            collection = self._client.collections.get(name)
-            collection.tenants.create([Tenant(name=tenant)])
+        Weaviate cannot convert a class to multi-tenancy, so a plain class is the
+        one mode this backend does not speak, whatever the card says. The check
+        runs before any bookkeeping write, so a refused collection stays unbound
+        and every later operation on it fails :meth:`_get_collection`. On a
+        multi-tenant class *tenant* is provisioned; a failure there means it
+        already exists, and is logged at DEBUG.
+
+        A class created by an older version of this backend (see
+        :func:`outdated_filter_properties`) logs one WARNING per class per process,
+        naming :data:`MIGRATE_COMMAND`, and then binds as any other: it is never
+        refused for it. The same config read serves both checks.
+
+        Args:
+            name: The existing class.
+            tenant: The tenant to bind under.
+
+        Returns:
+            The class's base (untenanted) handle.
+
+        Raises:
+            ValueError: When the class is plain (not multi-tenant).
+        """
+        from weaviate.classes.tenants import Tenant
+
+        base = self._client.collections.get(name)
+        class_config = base.config.get()
+        if not class_config.multi_tenancy_config.enabled:
+            msg = (
+                f"Weaviate class '{name}' already exists and is plain (not "
+                "multi-tenant), and this backend binds only multi-tenant classes. "
+                "Fix: delete the class so that it is recreated multi-tenant on the "
+                "next bind. Its vectors are derived and are rebuilt as consumers "
+                "re-embed."
+            )
+            raise ValueError(msg)
+        if outdated_filter_properties(class_config):
+            _warn_outdated_once(name)
+        try:
+            base.tenants.create([Tenant(name=tenant)])
+        except Exception:  # noqa: BLE001
+            logger.debug("Tenant '%s' may already exist on collection '%s'", tenant, name)
+        return base
 
     def add(self, collection: str, entries: list[VectorEntry]) -> None:
         """Ingest embedding entries into a Weaviate collection.
 
         Uses batch insertion with pre-populated vectors. Every object is stamped
-        with the backend's ``team_id`` — the handle by which ``search``, ``remove``
-        and ``delete_by_team`` later find it.
+        with the backend's ``team_id`` — the handle by which ``search`` and
+        ``remove`` later find it.
 
         A backend with no ``team_id`` stamps ``""`` rather than omitting the
-        property, so that the schema stays uniform and a sweep never meets an object
-        where it is absent. Writing is therefore still possible without a team where
-        querying is not: the asymmetry is deliberate, since ``""`` is a value a
-        sweeper can find and act on, whereas a *query* filtering on ``""`` would be
+        property, so that the schema stays uniform and every object carries it.
+        Writing is therefore still possible without a team where querying is not:
+        the asymmetry is deliberate, since a *query* filtering on ``""`` would be
         answering as an identity the caller never claimed.
 
         ``scope``, ``path`` and ``ordinal`` follow the opposite rule and are written
         **only when the entry sets them**. A Weaviate class created before a property
-        existed never gains it, so the live ``Planning`` and ``Knowledge_graph``
-        classes have no such properties; stamping a default would ask the cluster to
+        existed does not gain it on write, so a ``Planning`` or ``Knowledge_graph``
+        class from that time has no such properties until the migration command
+        rebuilds it with the full schema; stamping a default would ask the cluster to
         auto-extend a schema those producers never asked for. Omitting them keeps an
         entry from planning or the knowledge graph byte-identical to what it was
         before this dimension existed.
@@ -326,16 +477,25 @@ class WeaviateBackend:
         thread-safe, and the client underneath is shared by every consumer in the
         process.
 
+        **A batch that reports failed objects raises.** The client does not raise
+        on a rejected object; it collects it in ``batch.failed_objects``, which
+        ``dynamic()`` resets per call, so the list read after the context exits is
+        this call's alone.
+
         Args:
             collection: Target collection name.
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection has not been created.
+            ValueError: If the collection has not been created, or an entry's
+                ``scope`` starts or ends with whitespace; nothing is written then.
+            RuntimeError: If the batch reports one or more failed objects. The
+                message carries the count, the collection and the first failure.
         """
-        self._check_collection(collection)
+        for entry in entries:
+            check_scope(entry.scope)
         col = self._get_collection(collection)
-        tenant = self._effective_tenant(collection)
+        tenant = self._collection_tenants[collection]
 
         with col.batch.dynamic() as batch:
             for entry in entries:
@@ -344,6 +504,14 @@ class WeaviateBackend:
                     vector=entry.vector,
                     uuid=row_object_id(collection, self._team_id, tenant, entry.ref_id),
                 )
+
+        failed = col.batch.failed_objects
+        if failed:
+            msg = (
+                f"{len(failed)} of {len(entries)} object(s) failed to write to "
+                f"collection '{collection}': {failed[0].message}"
+            )
+            raise RuntimeError(msg)
 
     def _object_properties(self, entry: VectorEntry) -> dict[str, str | int]:
         """Build the Weaviate property payload for one entry.
@@ -405,7 +573,7 @@ class WeaviateBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
-        self._check_collection(collection)
+        check_scope(scope)
         col = self._get_collection(collection)
         col.data.delete_many(
             where=Filter.by_property("ref_id").contains_any(ref_ids)
@@ -455,7 +623,7 @@ class WeaviateBackend:
 
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
-        self._check_collection(collection)
+        check_scope(scope)
         col = self._get_collection(collection)
 
         result = col.query.near_vector(
@@ -469,24 +637,70 @@ class WeaviateBackend:
         threshold = query.score_threshold if query else None
         hits: list[SearchHit] = []
         for obj in result.objects:
-            props = obj.properties
             distance = obj.metadata.distance if obj.metadata and obj.metadata.distance else 0.0
             score = max(0.0, 1.0 - distance)
             if threshold is not None and score < threshold:
                 continue
-            ordinal = props.get(ORDINAL_PROPERTY)
-            hits.append(
-                SearchHit(
-                    ref_type=str(props.get("ref_type", "")),
-                    ref_id=str(props.get("ref_id", "")),
-                    text=str(props.get("text", "")),
-                    score=score,
-                    scope=_optional_str(props.get(SCOPE_PROPERTY)),
-                    path=_optional_str(props.get(PATH_PROPERTY)),
-                    ordinal=int(ordinal) if isinstance(ordinal, (int, float)) else None,
-                )
-            )
+            hits.append(_hit_of(obj.properties, score))
 
+        return SearchResult(hits=hits, status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search this team's objects for chunks whose text carries a query term.
+
+        A BM25 query on the ``text`` property, through the **same tenanted handle**
+        and the **same** ``filters=`` :meth:`search` sends — :meth:`_build_filter`
+        over the same arguments — so the team leg, the scope and the prefix are
+        applied on the cluster before ``limit``, exactly as for a similarity
+        query. BM25 ORs the terms, and the property's default word tokenisation
+        lowercases them. No schema change: ``text`` is declared without index
+        flags, and the server default makes it BM25-searchable.
+
+        A blank query answers no hits **before any client call**: an empty BM25
+        query is not "nothing" to the server.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to objects carrying this ``scope``.
+            path_prefix: Restrict the search to objects whose ``path`` starts with this.
+
+        Returns:
+            Up to ``top_k`` hits in BM25 order, each carrying its BM25 score (or
+            ``1.0`` when the server returns none).
+
+        Raises:
+            ValueError: As :meth:`search` raises.
+        """
+        from weaviate.classes.query import MetadataQuery
+
+        check_path_prefix(path_prefix)
+        check_shared_scope(collection, scope)
+        check_scope(scope)
+        col = self._get_collection(collection)
+        filters = self._build_filter(collection, None, scope=scope, path_prefix=path_prefix)
+        if not query.split():
+            return SearchResult(hits=[], status=CollectionStatus.READY)
+
+        result = col.query.bm25(
+            query=query,
+            query_properties=["text"],
+            filters=filters,
+            limit=top_k,
+            return_metadata=MetadataQuery(score=True),
+        )
+        hits = [
+            _hit_of(obj.properties, 1.0 if obj.metadata.score is None else obj.metadata.score)
+            for obj in result.objects
+        ]
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
     # ------------------------------------------------------------------
@@ -554,91 +768,8 @@ class WeaviateBackend:
         return dict(query.params)
 
     # ------------------------------------------------------------------
-    # Team-scoped cleanup (not part of VectorStoreService)
-    # ------------------------------------------------------------------
-
-    def list_collections(self) -> list[str]:
-        """Return the names of every collection present in the cluster.
-
-        Unlike the protocol methods this reads the cluster rather than the
-        backend's own bookkeeping, so a cleanup process that never created a
-        collection can still enumerate what is there.
-
-        Returns:
-            Collection names, in whatever order the cluster reports them.
-        """
-        return list(self._client.collections.list_all().keys())
-
-    def delete_by_team(self, collection: str, team_id: str) -> int:
-        """Delete every object in *collection* stamped with *team_id*.
-
-        Existence is checked against the cluster, not ``_collections_created``:
-        the caller is typically a sweeper reaping a team that no longer exists,
-        so it never created the collection through this backend.
-
-        The filter is on the **argument** alone. Unlike ``search`` and
-        ``remove`` this method does not add the backend's own team predicate —
-        anding it on would leave a sweeper able to reap only itself, which is
-        the one team that is never being reaped.
-
-        **A collection shared across teams is refused, before any cluster call.**
-        On such a collection ``team_id`` records *who wrote the row* and is read by
-        nothing once the query predicate stops using it, so a sweeper pointed at it
-        would delete rows another live team is still reading, from a tree that still
-        exists. This method has no caller anywhere in ``src/``, which is exactly why
-        it needs a guard rather than a docstring: the first caller will be written
-        by someone reading the signature. The check consults a module-level fact
-        rather than this backend's own bookkeeping, so it still bites on an
-        administrative backend that has created no collection — the only kind a
-        sweeper has.
-
-        Args:
-            collection: Target collection name.
-            team_id: The team whose objects are to be removed.
-
-        Returns:
-            Number of objects deleted, or ``0`` when the cluster reports none.
-
-        Raises:
-            ValueError: If the collection is shared across teams, or does not
-                exist in the cluster.
-        """
-        from weaviate.classes.query import Filter
-
-        if not collection_is_team_scoped(collection):
-            msg = (
-                f"Collection '{collection}' is shared across teams, so deleting one "
-                "team's objects would remove rows another live team is still reading. "
-                "Remove by ref_id with a scope instead."
-            )
-            raise ValueError(msg)
-
-        if not self._client.collections.exists(collection):
-            msg = f"Collection '{collection}' does not exist"
-            raise ValueError(msg)
-
-        col = self._get_collection(collection)
-        result = col.data.delete_many(
-            where=Filter.by_property(TEAM_ID_PROPERTY).equal(team_id),
-        )
-        return int(getattr(result, "successful", 0) or 0)
-
-    # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
-
-    def _check_collection(self, collection: str) -> None:
-        """Raise ``ValueError`` if *collection* was never created via this backend.
-
-        Args:
-            collection: Collection name to validate.
-
-        Raises:
-            ValueError: If the collection has not been created.
-        """
-        if collection not in self._collections_created:
-            msg = f"Collection '{collection}' does not exist"
-            raise ValueError(msg)
 
     def _team_filter(self) -> FilterReturn:
         """Return the predicate restricting a query to this backend's own team.
@@ -669,8 +800,7 @@ class WeaviateBackend:
             msg = (
                 "This backend was built without a team_id, so it cannot search or "
                 "remove — those are scoped to the owning team. Pass team_id to the "
-                "constructor. Cluster administration (list_collections, "
-                "delete_by_team) needs no team and is unaffected."
+                "constructor."
             )
             raise ValueError(msg)
         return Filter.by_property(TEAM_ID_PROPERTY).equal(self._team_id)
@@ -684,7 +814,9 @@ class WeaviateBackend:
         never instead of it — a scoped query is still a team's query, and no
         argument can widen it past its own team. A predicate left at ``None``
         contributes no leg, so the default there is exactly the team filter this
-        backend has always applied.
+        backend has always applied. An empty ``path_prefix`` contributes none
+        either: it filters nothing, so an object without a ``path`` still matches,
+        as it does on every other backend.
 
         On a collection listed in
         :data:`~akgentic.tool.vector_store.protocol.SHARED_COLLECTIONS` the team leg
@@ -700,7 +832,8 @@ class WeaviateBackend:
             collection: The collection being queried, which decides whether the
                 team leg is part of the predicate.
             scope: Restrict to objects carrying this ``scope``, or ``None``.
-            path_prefix: Restrict to objects whose ``path`` starts with this, or ``None``.
+            path_prefix: Restrict to objects whose ``path`` starts with this.
+                ``None`` and ``""`` add no leg.
 
         Returns:
             The conjunction of every applicable predicate.
@@ -720,7 +853,7 @@ class WeaviateBackend:
             legs.append(self._team_filter())
         if scope is not None:
             legs.append(Filter.by_property(SCOPE_PROPERTY).equal(scope))
-        if path_prefix is not None:
+        if path_prefix:
             # ``check_path_prefix`` has already refused ``*`` and ``?`` for this reason:
             # both are wildcards in Weaviate's ``Like`` operator, and the v4 filter API
             # offers no escape, so a literal one in a prefix would widen the match here
@@ -731,29 +864,20 @@ class WeaviateBackend:
             predicate = predicate & leg
         return predicate
 
-    def _effective_tenant(self, name: str) -> str | None:
-        """The tenant every operation on *name* runs under — the collection's, else the default.
-
-        One rule, read by :meth:`_get_collection` to choose the handle and by
-        :meth:`add` to derive each object's id, so the id always names the
-        tenant the object was actually written to.
-        """
-        return self._collection_tenants.get(name) or self._tenant
-
     def _get_collection(self, name: str) -> weaviate.collections.Collection:
-        """Return the Weaviate collection handle, with tenant if applicable.
+        """Return the tenanted handle the bind cached, refusing a collection never bound.
 
-        Resolves the effective tenant from the per-collection mapping first,
-        falling back to the backend-level default tenant.
+        The handle is scoped to the tenant recorded at bind, so the handle,
+        :meth:`add`'s object ids and every query agree on it.
 
-        **The handle is cached per ``(name, tenant)``, and it has to be.**
+        **The handle is cached at bind, and it has to be.**
         ``client.collections.get`` builds a *new* ``Collection`` on every call
         (``weaviate/collections/collections/executor.py:85-91``), and each one
         constructs a ``_BatchCollectionWrapper`` whose ``__init__`` creates a
         ``ThreadPoolExecutor`` (``weaviate/collections/batch/collection.py:127-128``)
         that nothing ever shuts down. Uncached, every ``add()`` leaked one idle
-        pool for the lifetime of the process. ``with_tenant()`` returns a
-        different ``Collection``, so the tenant is part of the key.
+        pool for the lifetime of the process. ``with_tenant()`` returns another
+        ``Collection`` again, which is why the bind caches the tenanted one.
 
         **The invariant that makes a cached handle safe: a backend instance
         belongs to exactly one actor.** The vendor's "not thread-safe" caveat is
@@ -775,17 +899,17 @@ class WeaviateBackend:
             name: Collection name.
 
         Returns:
-            Weaviate collection object (optionally scoped to tenant).
+            The Weaviate collection object, scoped to its tenant.
+
+        Raises:
+            ValueError: If the collection was never bound through this backend,
+                or its bind was refused.
         """
-        tenant = self._effective_tenant(name)
-        cached = self._collection_handles.get((name, tenant))
-        if cached is not None:
-            return cached
-        col = self._client.collections.get(name)
-        if tenant:
-            col = col.with_tenant(tenant)
-        self._collection_handles[(name, tenant)] = col
-        return col
+        handle = self._collection_handles.get(name)
+        if handle is None:
+            msg = f"Collection '{name}' does not exist"
+            raise ValueError(msg)
+        return handle
 
 
 # ---------------------------------------------------------------------------

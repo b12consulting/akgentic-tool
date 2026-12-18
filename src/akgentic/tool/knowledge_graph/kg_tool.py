@@ -33,6 +33,7 @@ from akgentic.tool.core import (
     normalize_system_prompt_to_llm_context,
 )
 from akgentic.tool.core.observer import ActorToolObserver
+from akgentic.tool.errors import RetriableError
 from akgentic.tool.knowledge_graph.kg_actor import (
     KG_ACTOR_NAME,
     KG_ACTOR_ROLE,
@@ -410,6 +411,19 @@ class KnowledgeGraphTool(ToolCard):
 
             Use this tool to add new entities, update existing ones, create or
             remove relations, and delete entities from the knowledge graph."""
+            if not (
+                update.create_entities
+                or update.update_entities
+                or update.delete_entities
+                or update.create_relations
+                or update.delete_relations
+            ):
+                raise RetriableError(
+                    "update_graph received no operation, so nothing was changed. Pass at "
+                    "least one of create_entities, update_entities, delete_entities, "
+                    "create_relations, delete_relations. This tool only edits the graph: "
+                    "a reply to a teammate goes in your final answer, not here."
+                )
             return kg_proxy.update_graph(update)
 
         update_graph.__doc__ = params.format_docstring(update_graph.__doc__)

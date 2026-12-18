@@ -14,8 +14,8 @@ from akgentic.tool import WorkspaceTool
 | Actor | `#Workspace-<scope>/<kind>/<leaf>` — the **resolved three-segment path**, slashes included, so two principals' `notes` are two actors over two trees. **Created only when the card enables a capability that dispatches** — `workspace_exec`, or one of the three `workspace_rag_*` fields; a read-only or read/write card creates none at all. Where one does exist it is an ordinary **team child**: made by its card through `getChildrenOrCreate`, in exactly one team's roster, stopped by that team's teardown. It owns **dispatch and no shared state** — with `workspace_exec` on, the tree's sandbox backend and the single worker thread that runs commands on it, plus the retrieval indexing pipeline. Two teams over one tree get two actors, and the tree orders them — see *Lifetime* below |
 | Channels used | `TOOL_CALL` (11 callables, 13 with `workspace_exec`), `COMMAND` (`expand_media_refs`) |
 | Optional extras | `[docs]` for binary reads, `[vision]` for image resizing |
-| Environment | `AKGENTIC_WORKSPACES_ROOT` (default `./workspaces`) · `AKGENTIC_WORKSPACE_SHARED_KINDS` (default unset, which permits **no** shared tree — see *Sharing a tree across principals*) · `AKGENTIC_LOCK_BACKEND` (default `file`) · `AKGENTIC_DOCUMENT_STORE` (default `yaml`) · `AKGENTIC_WORKSPACE_EXTENSIONS` (comma-separated; default unset, which accepts the extensions the readers read — see *Where the files live*). The `SHARED_KINDS`, `LOCK_BACKEND` and `DOCUMENT_STORE` variables are read on every bind, and a value they cannot use fails that bind |
-| External tools | `git` (optional — the journal, see below), `rg` (optional — accelerates `workspace_grep`) |
+| Environment | `AKGENTIC_WORKSPACES_ROOT` (default `./workspaces`) · `AKGENTIC_WORKSPACE_SHARED_KINDS` (default unset, which permits **no** shared tree — see *Sharing a tree across principals*) · `AKGENTIC_LOCK_BACKEND` (default `file`) · `AKGENTIC_DOCUMENT_STORE` (default `yaml`) · `AKGENTIC_WORKSPACE_EXTENSIONS` and `AKGENTIC_WORKSPACE_VALIDATORS` (default unset — see *What a write must pass*). The `SHARED_KINDS`, `LOCK_BACKEND` and `DOCUMENT_STORE` variables are read on every bind, and a value they cannot use fails that bind |
+| External tools | `git` (optional — the journal, see below) |
 
 ---
 
@@ -37,8 +37,9 @@ the file rather than consulting a record of who wrote it.
 
 Retrieval degrades further **within** itself: with the capability on and no store reachable, every
 retrieval callable answers one sentence rather than raising, and a search whose embedding call fails
-falls back to its keyword leg. ("No store reachable" means the backend this card's `vector_store`
-names could not be built — on the `local` backend that is the **team's** `#VectorStore`,
+falls back to its keyword leg, which the store answers with no embedding. ("No store reachable"
+means the backend this card's `vector_store` names could not be built — on the `local` backend
+that is the **team's** `#VectorStore`,
 which files the index under the tree's sibling metadata directory, and on a cluster backend there is
 no actor at all, only a client that failed to connect. The in-memory backend is not a workspace
 backend: a card that names it explicitly is refused at bind, and a card that names no backend gets
@@ -707,13 +708,27 @@ the most relevant files rather than an arbitrary alphabetical slice.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `expose` | `set[Channels]` | `{TOOL_CALL}` | |
-| `max_results` | `int` | `100` | Cap on reported matches; truncation is announced. |
-| `max_line_length` | `int` | `2000` | Longer matching lines are clipped, so one minified file cannot flood the context. |
+| `max_results` | `int` | `100` | Matching lines returned **in total**, across all files; truncation is announced. |
+| `max_line_length` | `int` | `2000` | Every returned line is cut to this many characters, so one minified file cannot flood the context. |
 
-`pattern` is Python `re` syntax; `include` restricts the file set by glob. `ripgrep` is used when
-`rg` is on PATH, with a pure-Python fallback otherwise — the output format is the same either way,
-and the fallback walks files newest-first so the `max_results` cut keeps recent matches. An
-invalid regex comes back as `RetriableError`.
+One engine, Python `re`, in-process — no external binary, so the same call answers the same on
+every image. The contract:
+
+1. **Syntax.** `pattern` is Python `re` syntax (lookaround works). An invalid regex comes back as
+   `RetriableError`.
+2. **Files.** Every regular file under `path` matching the `include` glob, except any file under a
+   `.git` directory at any depth (so `path=".git"` searches nothing) and binary files — a NUL byte
+   in the first 8 KiB. Hidden files are searched; `.gitignore` is **not** honoured.
+3. **Containment first.** A candidate resolving outside the tree (an escaping symlink) is dropped
+   before it is read, so it never spends the budget. A symlinked directory is not descended into.
+4. **Order.** Newest-modified file first, ties by workspace-relative path ascending; lines within a
+   file in file order. Line numbers are the ones `workspace_read` shows.
+5. **Caps.** At most `max_results` matching lines in total, each cut to `max_line_length`.
+6. **Truncation.** When a further match exists, a final line
+   `[... truncated: showing first N matches; narrow pattern, path or include ...]` says so. The
+   search stops at that match, so no total is counted.
+
+The output is one `path:lineno: line` per match, or `No matches found.`
 
 ### `ExpandMediaRefs` — `expand_media_refs(prompt) -> list[str | MediaContent]`
 
@@ -913,10 +928,14 @@ heading path and re-synthesises a cut table's header row, so a read of `[start_l
 not contain those lines. Both are true and they are not reconciled.
 
 **A hit's text comes from the vector store, not from the cache**, which is what keeps a file whose
-extraction body was evicted both searchable and readable. That file loses only its lexical leg:
-the keyword search skips an evicted body rather than slicing it, and its stored offsets degrade to
-provenance. The consequence is worth stating plainly — `max_documents` bounds the size of the
-actor's state, **not** the size of the searchable corpus.
+extraction body was evicted both searchable and readable. That file loses **nothing**: both legs ask
+the store, the keyword leg through `keyword_search` over the text the store holds for every chunk,
+so an exact term in an evicted document is still a keyword hit. The consequence is worth stating
+plainly — `max_documents` bounds the cached document bodies, **not** the size of the searchable
+corpus. The keyword leg matches a lowercased substring of any query term on the in-process backends
+(`local`, in-memory) and whole word tokens on a cluster backend, so `forecast` finds `forecasting`
+on the former only; and because the stored text begins with the chunk's heading path, a term that
+appears only in a heading is a keyword hit too.
 
 **`path_prefix` must not contain `*` or `?`, and a prefix carrying either is refused with a
 sentence.** Both are legal in a POSIX filename; both are wildcards in Weaviate's `Like` operator,
@@ -925,9 +944,11 @@ treats them literally. The v4 filter API offers no escape, so the same query wou
 two different things depending on where the collection happens to live. A prefix is a filter rather
 than a filename, so a shorter wildcard-free prefix still reaches the file.
 
-**Every failure degrades and none raises.** No vector store, an embedding call that fails or returns
-nothing, a search that fails: each yields one warning and the keyword leg alone. With retrieval off
-entirely the callable answers the same sentence its two siblings do.
+**Every failure degrades and none raises.** An embedding call that fails or returns nothing, or a
+`search` that fails: each yields one warning and the keyword leg alone. A `keyword_search` that
+fails yields one warning and the vector leg alone. Both legs failing — no vector store, or a
+collection that was never created — answers the unavailable sentence rather than claiming nothing
+matched. With retrieval off entirely the callable answers the same sentence its two siblings do.
 
 ### `NewFileMessage` — the handler an upload addresses
 
@@ -963,11 +984,11 @@ Seven properties, each of them load-bearing:
 | `workspace_read` | `(path, offset=1, limit=2000, force_document_regeneration=False)` | 1-indexed line numbers; binary formats via MarkItDown |
 | `workspace_list` | `(path="", depth=1)` | flat list or ASCII tree |
 | `workspace_glob` | `(pattern, path="")` | brace expansion; mtime-ordered |
-| `workspace_grep` | `(pattern, path="", include="")` | `rg` when available |
+| `workspace_grep` | `(pattern, path="", include="")` | Python `re`; newest first; capped, with a truncation note |
 | `workspace_view` | `(path) -> BinaryContent` | vision input |
 | `workspace_write` | `(path, content)` | gated; preserves the file's existing CRLF/LF ending |
 | `workspace_edit` | `(path, old_string, new_string, replace_all=False)` | gated; 7-strategy match cascade, exact-only on a changed file |
-| `workspace_multi_edit` | `(edits: list[EditItem])` | gated; **all-or-nothing** across every file it names |
+| `workspace_multi_edit` | `(edits: list[EditItem])` | gated; **all-or-nothing** across every file it names; a key an `EditItem` does not declare is refused with a retry |
 | `workspace_patch` | `(patch_text)` | gated; GNU unified diff, add / update / delete; **all-or-nothing** |
 | `workspace_delete` | `(path)` | gated |
 | `workspace_mkdir` | `(path)` | routed but not gated; creates parents, idempotent |
@@ -1198,12 +1219,47 @@ component-level (`Path.is_relative_to`), so a sibling workspace whose name share
 pointing out of the tree does not escape either. The journal directory is outside the root by that
 same rule, which is precisely why it is there.
 
-Writes accept only **allowed extensions**: every write — `workspace_write`,
-edits, patches, seeded resources and the server's upload route — goes through `Filesystem._stage`,
-which refuses any other extension with `ExtensionNotAllowedError`, a `PermissionError`. The default is
-`TEXT_EXTENSIONS | DocumentReader.extensions`, the formats the workspace can read back;
-`AKGENTIC_WORKSPACE_EXTENSIONS` replaces it. A name without an extension (`.ragignore`, `Makefile`)
-is accepted. `workspace_exec` writes through the mount, not `Filesystem`, so it is not covered.
+#### What a write must pass
+
+Every write — `workspace_write`, edits, patches, seeded resources and the server's upload route —
+goes through `Filesystem._stage`, which shows the path and the bytes to a chain of **validators**
+before anything is staged. A refusal is a `WriteRefusedError`, a `PermissionError` whose message
+tells the writer what is accepted.
+
+The chain always starts with `NameAndContentValidator`:
+
+| Check | Rule | Example refused |
+|---|---|---|
+| Extension | Must be on the allowlist. Default: `.txt .md .rst .log .py .js .ts .sh .sql .css .html .xml .json .jsonl .yaml .yml .toml .cfg .ini .csv .tsv`, the document formats `.pdf .docx .xlsx .xls .pptx .msg .epub` and the images `.jpg .jpeg .png .gif .bmp .webp` | `tool.exe`, `archive.zip` |
+| No extension | Refused, except the two files the workspace writes itself, `.gitignore` and `.ragignore` | `Makefile`, `LICENSE`, `payload`, `.exe` |
+| Binary content | A document or image must start with its format's signature | an executable renamed `tool.pdf` |
+| Text content | A text format must be UTF-8 | an executable renamed `tool.txt`, a Windows-1252 `.csv` |
+
+`AKGENTIC_WORKSPACE_EXTENSIONS` (comma-separated, e.g. `.md,.csv,.parquet`) **replaces** the
+allowlist. This is the deployment's decision about what may be stored: set it to narrow the default
+(the default accepts scripts such as `.sh` and `.py`, which `workspace_exec` teams need) or to add a
+format. An extension only this variable adds is checked by name alone.
+
+**This is a naming and format check, not a malware scan.** A harmful script is valid UTF-8 text, a
+zip renamed `.docx` passes (the office formats are zip files), and `workspace_exec` writes through
+the mount rather than `Filesystem`. A deployment that must scan content appends its own validator:
+
+```python
+from akgentic.tool.workspace import WRITE_VALIDATOR_CLASSES, WriteRefusedError
+
+class Antivirus:
+    def check(self, path: str, data: bytes) -> None:
+        if scanner.is_infected(data):
+            raise WriteRefusedError(f"'{path}' was refused by the malware scan")
+
+WRITE_VALIDATOR_CLASSES["antivirus"] = Antivirus   # in every process that opens a workspace
+```
+
+and names it in `AKGENTIC_WORKSPACE_VALIDATORS=antivirus` (comma-separated, run in order after the
+default, which cannot be removed). A name with no registered class fails when the workspace is
+opened — the bind on a worker, the request on the server — never by skipping the check. A validator
+is built each time a workspace is opened, so its constructor must be cheap and connect lazily; it
+runs synchronously on every write, edits included.
 
 Writes are **atomic**: bytes are staged in a `.spec.md.<32 hex>.tmp` file in the target's own
 directory and published with `os.replace`, so a concurrent reader resolves the path to either the

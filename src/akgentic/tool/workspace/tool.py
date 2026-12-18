@@ -22,7 +22,7 @@ this is still a documented import path — the package's own ``__init__`` used i
 until this decomposition, and the test suite imports from it. Warning here would
 fire on healthy code.
 
-Public names only. Private helpers (``_paginate``, ``_grep_rg``,
+Public names only. Private helpers (``_paginate``, ``_grep_python``,
 ``_PILLOW_WARN_EMITTED``, …) are **not** re-exported: ``__model__`` markers can
 only ever name public models, and a shim that carried private helpers would
 invite new code to depend on the old layout.

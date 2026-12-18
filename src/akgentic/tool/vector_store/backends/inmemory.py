@@ -17,6 +17,7 @@ from akgentic.tool.vector_store.protocol import (
     VectorQuery,
     VectorStoreParam,
     check_path_prefix,
+    check_scope,
     check_shared_scope,
 )
 from akgentic.tool.vector_store.registry import BackendContext, BackendSpec, register_backend
@@ -50,6 +51,66 @@ def _entry_matches(
     if path_prefix is not None and not (entry.path or "").startswith(path_prefix):
         return False
     return True
+
+
+def _hit_of(entry: VectorEntry, score: float) -> SearchHit:
+    """The :class:`SearchHit` one stored *entry* answers as, scored *score*.
+
+    The one place an entry becomes a hit, so a similarity hit and a keyword hit
+    carry the same metadata by construction.
+    """
+    return SearchHit(
+        ref_type=entry.ref_type,
+        ref_id=entry.ref_id,
+        text=entry.text,
+        score=score,
+        scope=entry.scope,
+        path=entry.path,
+        ordinal=entry.ordinal,
+    )
+
+
+def _keyword_hits(
+    index: VectorIndex,
+    query: str,
+    top_k: int,
+    scope: str | None,
+    path_prefix: str | None,
+) -> list[SearchHit]:
+    """The entries of *index* whose text carries a term of *query*, in index order.
+
+    The lexical rule both index-over-numpy backends answer ``keyword_search``
+    with: a case-insensitive substring test of each whitespace-separated term
+    against the stored text, any one term being enough. The predicate is
+    :func:`_entry_matches`, the one ``search`` filters with, so the two queries
+    see exactly the same rows. Deduped by ``ref_id`` (the first match wins),
+    scored ``1.0`` because a substring test has no rank, and cut to *top_k*.
+
+    Args:
+        index: The collection's index.
+        query: The query text; a query with no terms matches nothing.
+        top_k: Maximum number of hits.
+        scope: Restrict to entries carrying this ``scope``.
+        path_prefix: Restrict to entries whose ``path`` starts with this.
+
+    Returns:
+        Up to *top_k* hits, each scored ``1.0``.
+    """
+    terms = [term.lower() for term in query.split()]
+    hits: list[SearchHit] = []
+    if not terms:
+        return hits
+    seen: set[str] = set()
+    for entry in index._entries:
+        if len(hits) >= top_k:
+            break
+        if entry.ref_id in seen or not _entry_matches(entry, scope, path_prefix):
+            continue
+        text = entry.text.lower()
+        if any(term in text for term in terms):
+            seen.add(entry.ref_id)
+            hits.append(_hit_of(entry, 1.0))
+    return hits
 
 
 class InMemoryBackend:
@@ -93,8 +154,11 @@ class InMemoryBackend:
             entries: List of vector entries to store.
 
         Raises:
-            ValueError: If the collection does not exist.
+            ValueError: If the collection does not exist, or an entry's ``scope``
+                starts or ends with whitespace; nothing is written then.
         """
+        for entry in entries:
+            check_scope(entry.scope)
         index = self._get_index(collection)
         for entry in entries:
             index.add(entry)
@@ -128,6 +192,7 @@ class InMemoryBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         index = self._get_index(collection)
         if scope is None and path_prefix is None:
             index.remove(set(ref_ids))
@@ -180,6 +245,7 @@ class InMemoryBackend:
         """
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
+        check_scope(scope)
         index = self._get_index(collection)
         scoped = scope is not None or path_prefix is not None
         refined = query is not None and (bool(query.filters) or query.score_threshold is not None)
@@ -190,6 +256,46 @@ class InMemoryBackend:
             hits = self._filtered_search(
                 index, query_vector, top_k, query, scope=scope, path_prefix=path_prefix
             )
+        return SearchResult(hits=hits, status=CollectionStatus.READY)
+
+    def keyword_search(
+        self,
+        collection: str,
+        query: str,
+        top_k: int,
+        scope: str | None = None,
+        path_prefix: str | None = None,
+    ) -> SearchResult:
+        """Search a collection for entries whose text carries a query term.
+
+        The same two guards and the same lookup as :meth:`search`, in the same
+        order, then :func:`_keyword_hits`: a case-insensitive substring test of
+        each term over the stored texts, through the predicate :meth:`search`
+        filters with.
+
+        **This backend carries no team predicate, and needs none.** Team
+        isolation is structural: one ``#VectorStore`` and one backend instance per
+        team, so another team's rows are not in this index at all.
+
+        Args:
+            collection: Target collection name.
+            query: The query text; its whitespace-separated terms are matched.
+            top_k: Maximum number of results to return.
+            scope: Restrict the search to entries carrying this ``scope``.
+            path_prefix: Restrict the search to entries whose ``path`` starts with this.
+
+        Returns:
+            Up to ``top_k`` hits in index order, each scored ``1.0``, and
+            collection status ``READY``.
+
+        Raises:
+            ValueError: As :meth:`search` raises.
+        """
+        check_path_prefix(path_prefix)
+        check_shared_scope(collection, scope)
+        check_scope(scope)
+        index = self._get_index(collection)
+        hits = _keyword_hits(index, query, top_k, scope, path_prefix)
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
     # ------------------------------------------------------------------
@@ -349,17 +455,7 @@ class InMemoryBackend:
             if entry is None:
                 logger.warning("Search returned ref_id '%s' not found in entries", ref_id)
                 continue
-            hits.append(
-                SearchHit(
-                    ref_type=entry.ref_type,
-                    ref_id=entry.ref_id,
-                    text=entry.text,
-                    score=score,
-                    scope=entry.scope,
-                    path=entry.path,
-                    ordinal=entry.ordinal,
-                )
-            )
+            hits.append(_hit_of(entry, score))
         return hits
 
 

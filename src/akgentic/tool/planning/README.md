@@ -93,7 +93,7 @@ above, and every stored card writing `vector_store: false` keeps loading.
 |---|---|---|---|
 | `dimension` | `int` | `1536` | Embedding dimensionality; must be the native width of a known `embedding_model`, refused at bind otherwise. |
 | `backend` | `str` | `default_backend()` | Any **registered** backend name — `inmemory`, `weaviate`, `qdrant`, or one a deployment registers itself. Not a closed union: the set is the registry's, so a name nobody registered fails the build rather than silently taking a branch. The two cluster backends need `akgentic-tool[weaviate]` / `[qdrant]`. |
-| `tenant` | `str \| None` | `None` | Tenant id for multi-tenancy — usually the team id. Native on Weaviate; a payload field on Qdrant. |
+| `tenant` | `str \| None` | `None` | Optional tenant id; native on Weaviate, a payload field with no default on Qdrant. On Weaviate every class is multi-tenant and a card without a tenant writes the `default` tenant; cards with different tenants, or none, share one class and each sees only its own partition. The only refusal is an existing plain (not multi-tenant) class: its consumer degrades with one WARNING at bind until the class is deleted and recreated (see [the `tenant` row](../vector_store/README.md#collection-configuration-on-the-consumer-card)). Team isolation is the `team_id` filter, not the tenant. |
 | `params` | `dict[str, Any]` | `{}` | Backend-native settings passed through untouched. Schemaless by nature, so it is the one place `Any` is the honest type. |
 | `embedding_model` | `str` | `"text-embedding-3-small"` | The model that produces the collection's vectors. |
 | `embedding_provider` | `Literal["openai", "azure"]` | `"openai"` | The embedding API provider. |
@@ -177,6 +177,11 @@ class UpdatePlan(BaseModel):
 | `Task` | `TaskCreate` + `output: str`, `creator: str`, `updated_at: datetime` |
 
 `status` is `"pending" | "started" | "completed" | "abort"`.
+
+**A key the models do not declare, at any depth, is refused with a retry**, and so is a call that
+names no operation at all. `{"id": 3, "state": "completed"}` (for `status`), or a reply's request
+list put in this call, never returns `"Done"` with nothing changed: the whole call is refused.
+`Task` is the exception: it is persisted, so it ignores an unknown key and an old plan still loads.
 
 `description` over 300 characters is a **validation error** the model must correct; `output` over
 150 characters is **truncated to 147 characters plus `...`** by a `before` validator, so a verbose
@@ -264,8 +269,8 @@ PlanningTool(get_planning=GetPlanning(expose={LLM_CONTEXT, TOOL_CALL, COMMAND}))
 
 PlanningTool(update_planning=False)                          # read-only board for an observer agent
 
-PlanningTool(                                                # persistent, multi-tenant board;
-    vector_store=VectorStoreParam(backend="weaviate", tenant="team-42"),
+PlanningTool(                                                # persistent, in tenant 'acme';
+    vector_store=VectorStoreParam(backend="weaviate", tenant="acme"),
     search_score_threshold=0.65,                             # no store actor is created for it
 )
 

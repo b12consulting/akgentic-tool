@@ -46,6 +46,8 @@ def _mock_observer() -> Mock:
     observer.myAddress = _address("@Manager", "Manager")
 
     orchestrator_mock = Mock(spec=Orchestrator)
+    orchestrator_mock.reserve_member_name.return_value = True  # explicit: a bare Mock is truthy
+    orchestrator_mock.get_member_descriptions.return_value = {}  # explicit: the roster joins it
     orchestrator_mock.get_team.return_value = []
     orchestrator_mock.get_agent_catalog.return_value = []
     observer.proxy_ask.return_value = orchestrator_mock
@@ -71,8 +73,8 @@ def _agent_card(
     )
 
 
-def _member(name: str, role: str, is_self: bool = False) -> TeamMemberRow:
-    return TeamMemberRow(name=name, role=role, is_self=is_self)
+def _member(name: str, role: str, is_self: bool = False, description: str = "") -> TeamMemberRow:
+    return TeamMemberRow(name=name, role=role, is_self=is_self, description=description)
 
 
 def _role(
@@ -105,6 +107,111 @@ def test_roster_render_full() -> None:
     )
 
 
+# ── an undescribed member renders exactly as before descriptions existed ─────
+#
+# Literal strings of the output before the field was added, never rebuilt from the
+# line format: a rebuilt expectation passes whatever the format becomes.
+
+
+def test_undescribed_roster_render_full_is_byte_identical() -> None:
+    """A roster nobody described renders the pre-description bytes: no ':' and no tail."""
+    state = TeamRosterState(
+        members=[
+            TeamMemberRow(name="@Manager", role="Manager", is_self=True),
+            TeamMemberRow(name="@Developer", role="Developer", is_self=False),
+        ]
+    )
+
+    assert state.render_full() == (
+        "**Here is the team member list by name (and role):**\n"
+        "@Manager (role: Manager) - [you]\n"
+        "@Developer (role: Developer)"
+    )
+
+
+def test_undescribed_roster_delta_lines_are_byte_identical() -> None:
+    """Both delta lines of an undescribed member render the pre-description bytes."""
+    previous = TeamRosterState(
+        members=[TeamMemberRow(name="@AgentCarol", role="tester", is_self=False)]
+    )
+    current = TeamRosterState(
+        members=[TeamMemberRow(name="@AgentBob", role="architect", is_self=False)]
+    )
+
+    assert current.render_delta(previous) == (
+        "@AgentBob (role: architect) joined the team.\n@AgentCarol (role: tester) left the team."
+    )
+
+
+def test_explicitly_empty_description_renders_byte_identical() -> None:
+    """``description=""`` is the same as no description: the pre-description bytes."""
+    state = TeamRosterState(
+        members=[
+            TeamMemberRow(name="@Manager", role="Manager", is_self=True, description=""),
+            TeamMemberRow(name="@Developer", role="Developer", is_self=False, description=""),
+        ]
+    )
+    previous = TeamRosterState(
+        members=[TeamMemberRow(name="@AgentCarol", role="tester", is_self=False, description="")]
+    )
+    current = TeamRosterState(
+        members=[TeamMemberRow(name="@AgentBob", role="architect", is_self=False, description="")]
+    )
+
+    assert state.render_full() == (
+        "**Here is the team member list by name (and role):**\n"
+        "@Manager (role: Manager) - [you]\n"
+        "@Developer (role: Developer)"
+    )
+    assert current.render_delta(previous) == (
+        "@AgentBob (role: architect) joined the team.\n@AgentCarol (role: tester) left the team."
+    )
+
+
+# ── a described member: the description follows the role ────────────────────
+
+
+def test_described_roster_render_full_puts_the_description_after_the_role() -> None:
+    """A described member reads ``@Name (role: R): description``; ``- [you]`` comes last."""
+    state = TeamRosterState(
+        members=[
+            _member("@Lead", "Coordinator", is_self=True, description="Urban commute x All"),
+            _member("@Braking", "Connector", description="Braking system x Urban commute"),
+            _member("@Tester417", "Tester"),
+        ]
+    )
+
+    assert state.render_full() == (
+        "**Here is the team member list by name (and role):**\n"
+        "@Lead (role: Coordinator): Urban commute x All - [you]\n"
+        "@Braking (role: Connector): Braking system x Urban commute\n"
+        "@Tester417 (role: Tester)"
+    )
+
+
+def test_described_roster_delta_lines_carry_the_description() -> None:
+    """Joined and left lines use the same member line as ``render_full``, minus ``[you]``."""
+    previous = TeamRosterState(
+        members=[_member("@Steering", "Connector", description="Steering x City")]
+    )
+    current = TeamRosterState(
+        members=[_member("@Braking", "Connector", description="Braking system x Urban commute")]
+    )
+
+    assert current.render_delta(previous) == (
+        "@Braking (role: Connector): Braking system x Urban commute joined the team.\n"
+        "@Steering (role: Connector): Steering x City left the team."
+    )
+
+
+def test_roster_delta_is_not_keyed_on_the_description() -> None:
+    """Rows differing only in description are the same member: no delta."""
+    previous = TeamRosterState(members=[_member("@Braking", "Connector", description="Old")])
+    current = TeamRosterState(members=[_member("@Braking", "Connector", description="New")])
+
+    assert current.render_delta(previous) is None
+
+
 def test_roster_render_full_empty() -> None:
     """Roster render_full returns empty string when there are no members."""
     assert TeamRosterState(members=[]).render_full() == ""
@@ -121,8 +228,8 @@ def test_catalog_render_full() -> None:
 
     assert state.render_full() == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python, testing) [hireable]\n"
-        "Intern: Learns (Skills: none) [not hireable]"
+        "- Developer: Writes code (Skills: python, testing) [hireable]\n"
+        "- Intern: Learns (Skills: none) [not hireable]"
     )
 
 
@@ -136,8 +243,9 @@ def test_catalog_render_full_with_no_hireable_role_says_so() -> None:
 
     assert rendered == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python) [not hireable]\n"
-        "Intern: Learns (Skills: none) [not hireable]\n"
+        "- Developer: Writes code (Skills: python) [not hireable]\n"
+        "- Intern: Learns (Skills: none) [not hireable]\n"
+        "\n"
         "No role in this list can be hired."
     )
 
@@ -335,6 +443,27 @@ def test_roster_state_round_trip() -> None:
     assert restored.render_full() == state.render_full()
 
 
+def test_described_roster_state_round_trips() -> None:
+    """A row's description survives model_dump / model_validate."""
+    state = TeamRosterState(members=[_member("@Braking", "Connector", description="Braking")])
+    restored = TeamRosterState.model_validate(state.model_dump())
+
+    assert restored == state
+    assert restored.members[0].description == "Braking"
+
+
+def test_roster_state_loads_a_payload_written_before_descriptions() -> None:
+    """A cached roster row with no ``description`` key loads as undescribed."""
+    restored = TeamRosterState.model_validate(
+        {"members": [{"name": "@Manager", "role": "Manager", "is_self": True}]}
+    )
+
+    assert restored.members[0].description == ""
+    assert restored.render_full() == (
+        "**Here is the team member list by name (and role):**\n@Manager (role: Manager) - [you]"
+    )
+
+
 def test_catalog_state_round_trip() -> None:
     """RoleCatalogState round-trips through model_dump / model_validate.
 
@@ -370,7 +499,8 @@ def test_catalog_state_loads_a_payload_written_before_hireability() -> None:
     assert restored.roles[0].can_be_hired is False
     assert restored.render_full() == (
         "**Here is the team role list:**\n"
-        "Developer: Writes code (Skills: python) [not hireable]\n"
+        "- Developer: Writes code (Skills: python) [not hireable]\n"
+        "\n"
         "No role in this list can be hired."
     )
 

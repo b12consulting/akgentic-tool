@@ -19,13 +19,14 @@ from akgentic.core import ActorAddressProxy
 from akgentic.core.orchestrator import Orchestrator
 
 from akgentic.tool.errors import RetriableError
-from akgentic.tool.team.observer import TeamManagementToolObserver
 from akgentic.tool.team import (
     FireTeamMember,
     GetTeamRoster,
     HireTeamMember,
+    MemberHire,
     TeamTool,
 )
+from akgentic.tool.team.observer import TeamManagementToolObserver
 
 
 def _address(name: str, role: str = "Agent") -> ActorAddressProxy:
@@ -58,6 +59,8 @@ def _make_observer() -> Mock:
     # parent chain would strongly pin the observer through
     # ``tool._orchestrator_proxy`` and defeat the gc reclamation assertions).
     orchestrator = Mock(spec=Orchestrator)
+    orchestrator.reserve_member_name.return_value = True  # explicit: a bare Mock is truthy
+    orchestrator.get_member_descriptions.return_value = {}  # explicit: the roster joins it
     orchestrator.get_team.return_value = [_address("@Manager", "Manager")]
     observer.proxy_ask = Mock(return_value=orchestrator)
     return observer
@@ -96,7 +99,7 @@ def test_in_life_hire_unchanged() -> None:
     tool.observer(observer)
     hire_members = tool.get_tools()[0]
 
-    result = hire_members(["Developer"])
+    result = hire_members([MemberHire(role="Developer")])
     assert "Members hired:" in result
     observer.createActor.assert_called_once()
     observer.on_hire.assert_called_once()
@@ -143,10 +146,12 @@ def test_hire_callables_raise_after_stop() -> None:
     del observer
     gc.collect()
 
-    with pytest.raises(RetriableError, match="cannot hire"):
-        hire_members(["Developer"])
-    with pytest.raises(RetriableError, match="cannot hire"):
-        hire_member("Developer")
+    with pytest.raises(RetriableError, match=r"^Team is shutting down; cannot hire\.$"):
+        hire_members([MemberHire(role="Developer", name="@Late")])
+    with pytest.raises(RetriableError, match=r"^Team is shutting down; cannot hire\.$"):
+        hire_member("Developer", "@Late")
+    # A hire refused at shutdown reserves nothing (Story 71.1, AC 12).
+    tool._orchestrator_proxy.reserve_member_name.assert_not_called()  # type: ignore[attr-defined]
 
 
 def test_fire_callables_raise_after_stop() -> None:

@@ -40,7 +40,11 @@ import pytest
 
 from akgentic.tool.workspace.documents.cache import DocumentCache
 from akgentic.tool.workspace.documents.models import RagChunk, RagFile, RagStatus
-from akgentic.tool.workspace.documents.store import DocumentEntry, YamlDocumentStore
+from akgentic.tool.workspace.documents.store import (
+    DocumentEntry,
+    DocumentSummary,
+    YamlDocumentStore,
+)
 from akgentic.tool.workspace.models import content_sha
 from tests.workspace.conftest import (
     CHILD_TIMEOUT_S,
@@ -389,11 +393,11 @@ class _ClaimStealer:
     def evict(self, tree_key: str, path: str) -> None:
         self._inner.evict(tree_key, path)
 
-    def list_documents(self, tree_key: str) -> list[DocumentEntry]:
+    def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
         self.listings.append(tree_key)
-        return self._inner.list_documents(tree_key)
+        return self._inner.list_summaries(tree_key)
 
-    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentEntry | None:
+    def next_pending(self, tree_key: str, exclude: frozenset[str]) -> DocumentSummary | None:
         self.pending_calls.append(exclude)
         return self._inner.next_pending(tree_key, exclude)
 
@@ -440,8 +444,9 @@ class TestTheDrainReadsOneRecordAtATime:
     def test_it_performs_no_full_listing(self, harness: RagHarness, workspace_tree: Path) -> None:
         """A tree of a thousand documents must cost one record read, not a thousand.
 
-        ``reap_abandoned_rows`` and the render legitimately need every record and
-        keep ``list_documents``; the drain does not, which is the whole finding.
+        ``reap_abandoned_rows`` and the render legitimately ask about every record
+        and keep the listing, ``list_summaries``; the drain does not, which is the
+        whole finding.
         The reaper's listing is taken **before** the recorder is installed, so what
         is counted is the drain's own reads.
         """

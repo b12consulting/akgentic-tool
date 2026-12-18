@@ -8,8 +8,9 @@ first turn sees the table, every later turn sees only what moved.
 
 **Nothing here touches an actor, and nothing here reads the tree.**
 :func:`render_index_state` reads the tree's *metadata* — one directory scan of
-``<meta>/rag/`` plus one parse per record, bounded by ``max_documents`` — through
-the :class:`~akgentic.tool.workspace.documents.cache.DocumentCache` its caller
+``<meta>/rag/``, one ``stat`` per record, and a parse only for a record that
+changed since this process last read it — through the
+:class:`~akgentic.tool.workspace.documents.cache.DocumentCache` its caller
 already holds. That is the whole of its I/O, it happens on the calling agent's own
 thread, and it is where the render lives because rendering rows into
 :class:`RagIndexState` is this module's subject. A snapshot is not a search and is
@@ -128,13 +129,19 @@ def render_index_state(cache: DocumentCache, max_pending_shown: int) -> RagIndex
     **No file access inside the tree, and no tree sweep**: this is taken once per
     turn by every agent carrying the card, and a ``stat`` per candidate file would
     put a tree walk on the hot path for a display. Reading ``<meta>/rag/`` is not
-    that — it is one directory scan plus one parse per record, bounded by
-    ``max_documents`` (32, or 8 when the vector backend is in-memory). That is
-    real where ``<meta>`` is on a network share, and it has no mitigation on
-    offer: the directory holds every cross-process lock, so it lives beside the
-    tree it belongs to and moves nowhere. **No read-through cache is added here**
-    either: it would be exactly the in-memory state the records-on-disk move
-    removed.
+    that — it is one directory scan and one ``stat`` per record, plus a parse only
+    for a record that changed since this process last read it. The rows are
+    **not** bounded by ``max_documents``, which bounds cached bodies only: there
+    is one row per indexed file. The cost is real where ``<meta>`` is on a
+    network share, and it has no mitigation on offer: the directory holds every
+    cross-process lock, so it lives beside the tree it belongs to and moves
+    nowhere.
+
+    **It reads summaries, from the store's stat-checked map**, and that map is
+    not the in-memory state the records-on-disk move removed: that state was
+    **authoritative**, and this map is derived, checked against the disk on every
+    read and disposable — a second process still reads the disk. On a network
+    share the table may lag another host's write by the attribute-cache delay.
 
     The rows are sorted by **path**, so the render is stable across runs. A
     directory glob's order is the file system's, and a display that reordered
@@ -154,8 +161,8 @@ def render_index_state(cache: DocumentCache, max_pending_shown: int) -> RagIndex
     rows: list[RagFileRow] = []
     hidden = 0
     pending_shown = 0
-    for entry in sorted(cache.entries(), key=lambda stored: stored.path):
-        row = entry.row
+    for summary in sorted(cache.summaries(), key=lambda listed: listed.path):
+        row = summary.row
         if row is None:
             continue
         if row.status is RagStatus.PENDING:
@@ -165,7 +172,7 @@ def render_index_state(cache: DocumentCache, max_pending_shown: int) -> RagIndex
             pending_shown += 1
         rows.append(
             RagFileRow(
-                path=entry.path,
+                path=summary.path,
                 status=row.status.value,
                 chunk_count=row.chunk_count,
                 reason=row.reason or "",

@@ -14,11 +14,17 @@ from akgentic.tool.core import ContextState
 
 
 class TeamMemberRow(SerializableBaseModel):
-    """One team member as the roster state carries it."""
+    """One team member as the roster state carries it.
+
+    ``description`` is what the member is for, set at hire and never changed
+    afterwards. It defaults to empty, so a roster persisted before the field
+    existed still loads, and an undescribed member renders as it always did.
+    """
 
     name: str
     role: str
     is_self: bool
+    description: str = ""
 
 
 class TeamRosterState(ContextState):
@@ -27,12 +33,15 @@ class TeamRosterState(ContextState):
     members: list[TeamMemberRow]
 
     def render_full(self) -> str:
-        """The whole roster, byte-identical to the historical ``team_members`` prompt."""
+        """The whole roster, one member line each, the caller's marked ``- [you]``.
+
+        A roster nobody described is byte-identical to the historical
+        ``team_members`` prompt.
+        """
         if not self.members:
             return ""
         lines = [
-            f"{member.name} (role: {member.role})" + (" - [you]" if member.is_self else "")
-            for member in self.members
+            _member_line(member) + (" - [you]" if member.is_self else "") for member in self.members
         ]
         return "**Here is the team member list by name (and role):**\n" + "\n".join(lines)
 
@@ -41,7 +50,8 @@ class TeamRosterState(ContextState):
 
         A fire-and-rehire of the same name under a different role surfaces
         honestly as left + joined (ADR-037 §6). Unchanged members are never
-        re-listed.
+        re-listed. The description is not part of the key: it never changes
+        after a hire, and a member is announced, described, when it joins.
         """
         current_keys = {(member.name, member.role) for member in self.members}
         previous_keys = {(member.name, member.role) for member in previous.members}
@@ -49,9 +59,20 @@ class TeamRosterState(ContextState):
         left = [m for m in previous.members if (m.name, m.role) not in current_keys]
         if not joined and not left:
             return None
-        lines = [f"{member.name} (role: {member.role}) joined the team." for member in joined]
-        lines += [f"{member.name} (role: {member.role}) left the team." for member in left]
+        lines = [f"{_member_line(member)} joined the team." for member in joined]
+        lines += [f"{_member_line(member)} left the team." for member in left]
         return "\n".join(lines)
+
+
+def _member_line(member: TeamMemberRow) -> str:
+    """One member: name and role, then ``: description`` when it has one.
+
+    Both renderers go through here, so the full roster and its deltas cannot
+    drift. An undescribed member gets no ``:`` and no trailing text, which keeps
+    the prompt bytes — and the prompt cache — of a team that describes nobody.
+    """
+    line = f"{member.name} (role: {member.role})"
+    return f"{line}: {member.description}" if member.description else line
 
 
 class RoleRow(SerializableBaseModel):
@@ -73,18 +94,21 @@ class RoleCatalogState(ContextState):
     roles: list[RoleRow]
 
     def render_full(self) -> str:
-        """The whole catalog, one line per role, each marked hireable or not.
+        """The whole catalog as a markdown list, one bullet per role, each marked hireable or not.
 
         A catalog in which nothing is hireable is a legitimate configuration, so
         it renders in full and closes with a sentence saying so rather than
-        being truncated away.
+        being truncated away. That sentence follows a blank line: written straight
+        under the last bullet, markdown would fold it into that bullet.
         """
         if not self.roles:
             return ""
-        lines = [_role_line(row) for row in self.roles]
+        rendered = "**Here is the team role list:**\n" + "\n".join(
+            f"- {_role_line(row)}" for row in self.roles
+        )
         if not any(row.can_be_hired for row in self.roles):
-            lines.append("No role in this list can be hired.")
-        return "**Here is the team role list:**\n" + "\n".join(lines)
+            rendered += "\n\nNo role in this list can be hired."
+        return rendered
 
     def render_delta(self, previous: Self) -> str | None:
         """Roles added, removed, or re-described since ``previous``, keyed on role name.

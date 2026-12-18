@@ -9,19 +9,24 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from akgentic.core.utils.serializer import SerializableBaseModel
+from pydantic import ValidationError
 
 from akgentic.tool.knowledge_graph.models import (
     Entity,
     EntityCreate,
     EntityUpdate,
     GetGraphQuery,
+    GraphView,
     KnowledgeGraph,
     KnowledgeGraphState,
+    KnowledgeGraphStateEvent,
     ManageGraph,
     PathStep,
     Relation,
     RelationCreate,
     RelationDelete,
+    SearchHit,
     SearchQuery,
     SearchResult,
 )
@@ -430,3 +435,110 @@ class TestKnowledgeGraphState:
         """notify_state_change should be a no-op without observer."""
         state = KnowledgeGraphState()
         state.notify_state_change()  # Should not raise
+
+
+# ---------------------------------------------------------------------------
+# Tool-argument models refuse what they do not declare (Story 67.1, issue #461)
+# ---------------------------------------------------------------------------
+
+_ARGUMENT_MODEL_PAYLOADS: list[tuple[type[SerializableBaseModel], dict[str, object]]] = [
+    (ManageGraph, {}),
+    (EntityCreate, {"name": "A", "entity_type": "T", "description": "d"}),
+    (EntityUpdate, {"name": "A"}),
+    (RelationCreate, {"from_entity": "A", "to_entity": "B", "relation_type": "R"}),
+    (RelationDelete, {"from_entity": "A", "to_entity": "B", "relation_type": "R"}),
+    (SearchQuery, {"query": "q"}),
+]
+
+
+class TestArgumentModelsForbidExtraKeys:
+    """Every LLM-filled knowledge-graph argument model refuses an undeclared key."""
+
+    @pytest.mark.parametrize(
+        ("model", "payload"),
+        _ARGUMENT_MODEL_PAYLOADS,
+        ids=[model.__name__ for model, _ in _ARGUMENT_MODEL_PAYLOADS],
+    )
+    def test_one_undeclared_key_is_refused(
+        self, model: type[SerializableBaseModel], payload: dict[str, object]
+    ) -> None:
+        model.model_validate(payload)  # the base payload is valid on its own
+
+        with pytest.raises(ValidationError) as excinfo:
+            model.model_validate({**payload, "colour": "x"})
+
+        assert [error["type"] for error in excinfo.value.errors()] == ["extra_forbidden"]
+
+    def test_an_undeclared_key_on_a_nested_item_is_refused(self) -> None:
+        payload = {
+            "create_entities": [
+                {"name": "A", "entity_type": "T", "description": "d", "colour": "x"}
+            ]
+        }
+
+        with pytest.raises(ValidationError) as excinfo:
+            ManageGraph.model_validate(payload)
+
+        (error,) = excinfo.value.errors()
+        assert error["type"] == "extra_forbidden"
+        assert error["loc"] == ("create_entities", 0, "colour")
+
+    def test_a_request_list_is_refused(self) -> None:
+        request = {"message_type": "response", "recipient": "@X", "message": "..."}
+
+        with pytest.raises(ValidationError, match="extra_forbidden|Extra inputs"):
+            ManageGraph.model_validate({"messages": [request]})
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            Entity,
+            Relation,
+            KnowledgeGraph,
+            KnowledgeGraphState,
+            KnowledgeGraphStateEvent,
+            GraphView,
+            GetGraphQuery,
+            PathStep,
+            SearchHit,
+            SearchResult,
+        ],
+        ids=lambda model: model.__name__,
+    )
+    def test_persisted_query_and_result_models_do_not_forbid(
+        self, model: type[SerializableBaseModel]
+    ) -> None:
+        """No blanket sweep: only the argument models refuse unknown keys."""
+        assert model.model_config.get("extra") != "forbid"
+
+
+class TestArgumentModelsRoundTripUnderForbid:
+    """``SerializableBaseModel``'s own ``__model__`` key does not trip ``forbid``."""
+
+    def test_manage_graph_round_trips_with_every_list_populated(self) -> None:
+        mg = ManageGraph(
+            create_entities=[
+                EntityCreate(name="A", entity_type="T", description="d", observations=["o"])
+            ],
+            update_entities=[EntityUpdate(name="A", description="d2", add_observations=["p"])],
+            delete_entities=["B"],
+            create_relations=[
+                RelationCreate(from_entity="A", to_entity="C", relation_type="R", description="x")
+            ],
+            delete_relations=[RelationDelete(from_entity="A", to_entity="B", relation_type="R")],
+        )
+        dumped = mg.model_dump()
+        assert "__model__" in dumped
+        assert "__model__" in dumped["create_entities"][0]
+        assert "__model__" in dumped["update_entities"][0]
+        assert "__model__" in dumped["create_relations"][0]
+        assert "__model__" in dumped["delete_relations"][0]
+
+        assert ManageGraph.model_validate(dumped) == mg
+
+    def test_search_query_round_trips(self) -> None:
+        sq = SearchQuery(query="q", top_k=3, mode="keyword", include_edges=True)
+        dumped = sq.model_dump()
+        assert "__model__" in dumped
+
+        assert SearchQuery.model_validate(dumped) == sq

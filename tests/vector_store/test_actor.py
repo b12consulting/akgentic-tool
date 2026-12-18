@@ -625,6 +625,74 @@ class TestSearch:
         assert result.extra_field == "sentinel"
 
 
+class TestKeywordSearch:
+    """``keyword_search`` degrades branch for branch as ``search`` does.
+
+    On ``inmemory`` / ``local`` the workspace's store *is* this actor's proxy, so
+    these branches are the production path for two of the four backends.
+    """
+
+    def test_keyword_search_delegates_to_the_backend_with_every_argument(self) -> None:
+        actor = _make_actor()
+        backend = _mock_backend()
+        expected = SearchResult(hits=[], status=CollectionStatus.READY)
+        backend.keyword_search.return_value = expected
+        actor._backends[("inmemory", None)] = backend
+
+        result = actor.keyword_search("col1", "payment terms", 7, scope="ws-1", path_prefix="docs/")
+
+        backend.keyword_search.assert_called_once_with(
+            "col1", "payment terms", 7, scope="ws-1", path_prefix="docs/"
+        )
+        assert result is expected
+
+    def test_a_missing_collection_is_a_retriable_error(self) -> None:
+        actor = _make_actor()
+        backend = _mock_backend()
+        backend.keyword_search.side_effect = ValueError("Collection 'col1' does not exist")
+        actor._backends[("inmemory", None)] = backend
+
+        with pytest.raises(RetriableError, match="does not exist"):
+            actor.keyword_search("col1", "payment", 5)
+
+    def test_a_backend_failure_degrades_to_an_empty_result(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        actor = _make_actor()
+        backend = _mock_backend()
+        backend.keyword_search.side_effect = RuntimeError("cluster down")
+        actor._backends[("inmemory", None)] = backend
+
+        with caplog.at_level(logging.WARNING, logger=_ACTOR_LOGGER):
+            result = actor.keyword_search("col1", "payment", 5)
+
+        assert result == SearchResult(hits=[], status=CollectionStatus.READY)
+        assert len(_warnings(caplog)) == 1
+
+    def test_no_backend_degrades_to_an_empty_result(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        actor = _make_actor()
+
+        with _inmemory_extra_absent(), caplog.at_level(logging.WARNING, logger=_ACTOR_LOGGER):
+            result = actor.keyword_search("col1", "payment", 5)
+
+        assert result == SearchResult(hits=[], status=CollectionStatus.READY)
+        assert any("keyword search" in record.getMessage() for record in _warnings(caplog))
+
+    def test_a_keyword_search_changes_no_state(self) -> None:
+        """Read-only, as ``search`` is: nothing to persist, so nothing is notified."""
+        actor = _make_actor()
+        backend = _mock_backend()
+        backend.keyword_search.return_value = SearchResult(hits=[], status=CollectionStatus.READY)
+        actor._backends[("inmemory", None)] = backend
+
+        with patch.object(VectorStoreState, "notify_state_change") as notify:
+            actor.keyword_search("col1", "payment", 5)
+
+        notify.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # The state fields that left, and the checkpoint that must still load
 # ---------------------------------------------------------------------------

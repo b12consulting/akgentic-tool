@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 if TYPE_CHECKING:
     from akgentic.tool.workspace.workspace import Workspace
@@ -271,6 +271,10 @@ class FilePatch(BaseModel):
 
 class EditItem(BaseModel):
     """A single find-and-replace operation for workspace_multi_edit."""
+
+    # Filled in by the LLM: a misspelt key is refused with a retry instead of being
+    # silently dropped (issue #461).
+    model_config = ConfigDict(extra="forbid")
 
     path: str
     old_string: str

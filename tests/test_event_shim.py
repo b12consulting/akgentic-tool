@@ -58,6 +58,8 @@ _EXPECTED_ROOT_ALL: list[str] = [
     "Channels",
     "RetriableError",
     "RoleNotHireableError",  # epic 30: the hire refusal joins the stable error surface
+    "MemberNameRefusedError",  # epic 71: the member-name refusal joins it
+    "MemberDescriptionRefusedError",  # epic 71: so does the member-description refusal
     "CommandNotRecognized",
     "ToolObserverGone",
     "ToolObserver",

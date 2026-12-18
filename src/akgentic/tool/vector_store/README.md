@@ -55,7 +55,7 @@ as the creation, so a stored card that names `weaviate` explicitly and is *then*
 not take its whole team down for a cluster nothing will ever open.
 
 The consumer actor then resolves an **engine**, not a proxy. The four methods it calls —
-`create_collection`, `add`, `remove`, `search` — are exactly `VectorStoreService`, which the store
+`create_collection`, `add`, `remove`, `search` — are all in `VectorStoreService`, which the store
 actor and every backend satisfy with identical signatures, so nothing below the branch can tell
 them apart:
 
@@ -137,9 +137,12 @@ a field — see *The environment picks the backend* below. A card only overrides
 `PlanningTool` creates `planning`, `KnowledgeGraphTool` creates `knowledge_graph`. The
 `VectorStoreParam` therefore lives on the *consumer* card, not here.
 
-**Keyword search.** The backends answer pure similarity queries — `search` takes a vector and
-nothing else, and neither backend is ever asked for text. The lexical half of a hybrid search runs
-in the calling actor, over its own authoritative state. See below for why.
+**Keyword search.** `search` takes a vector and nothing else. A backend also answers
+`keyword_search` — a lexical match over the text it stores for every chunk, under exactly the
+predicates `search` applies (`scope`, `path_prefix`, team or tenant isolation) and with no
+embedding. The workspace retrieval search asks it for its lexical leg. The knowledge-graph and
+planning actors do not: their lexical half still runs in the calling actor, over its own
+authoritative state. See below for why.
 
 ---
 
@@ -176,7 +179,10 @@ answering on one host:port are two clients and never one; `http://localhost:8080
 **The cache names no vendor.** `get_client(key, connect)` takes the connect callable from the
 backend, which is the only place a client library is constructed, so adding a third cluster backend
 adds no branch there. Both `WeaviateBackend` and `QdrantBackend` take a connected client; neither
-connects and neither closes one. `close_all()` at process exit is the only closer.
+connects and neither closes one: a backend has no `close()`, because it does not own the connection.
+`close_all()` is process-level — it closes every client this process has cached, for every cluster —
+so it belongs at the end of a script or at process shutdown, where it also runs by itself through
+`atexit`, and it must not run while teams are live in the same process.
 
 ### Naming a cluster that is not there is an error
 
@@ -218,10 +224,10 @@ The Weaviate helpers live in the Weaviate backend module, not the package root, 
 ## Pluggable backends
 
 A backend is any object satisfying the `VectorStoreService` protocol (`create_collection`, `add`,
-`remove`, `search`). Backends register themselves by name; the actor resolves and routes to them
-through the registry and **never switches on a backend string**, so adding one needs no edit to the
-actor or the protocol. `inmemory`, `weaviate`, and `qdrant` are just the three built-ins, each
-registered the same way a third party would register its own.
+`remove`, `search`, `keyword_search`). Backends register themselves by name; the actor resolves
+and routes to them through the registry and **never switches on a backend string**, so adding one
+needs no edit to the actor or the protocol. `inmemory`, `local`, `weaviate`, and `qdrant` are just
+the four built-ins, each registered the same way a third party would register its own.
 
 ### The capability table
 
@@ -240,6 +246,7 @@ registered the same way a third party would register its own.
 | Built-in | `persists_in_actor_state` | `selectable_as_default` | Provisioned by |
 |---|---|---|---|
 | `inmemory` | `True` | `False` | always available |
+| `local` | `False` | `False` | a filesystem `root`; the workspace names it |
 | `weaviate` | `False` | `True` | `AKGENTIC_WEAVIATE_URL` |
 | `qdrant` | `False` | `True` | `AKGENTIC_QDRANT_URL` |
 
@@ -258,8 +265,9 @@ class PineconeBackend:                       # satisfies VectorStoreService stru
         ...
     def create_collection(self, name, config): ...
     def add(self, collection, entries): ...
-    def remove(self, collection, ref_ids): ...
-    def search(self, collection, query_vector, top_k, query=None): ...
+    def remove(self, collection, ref_ids, scope=None, path_prefix=None): ...
+    def search(self, collection, query_vector, top_k, scope=None, path_prefix=None, query=None): ...
+    def keyword_search(self, collection, query, top_k, scope=None, path_prefix=None): ...
 
 register_backend(BackendSpec(
     name="pinecone",
@@ -380,21 +388,23 @@ backend seam would make the same data rank differently on the two backends — d
 production on Weaviate. It also could not reproduce today's recall: the embedded text is
 `f"{entity.name}: {entity.description}"`, which omits `entity_type`, and ingest is best-effort, so
 BM25 over the stored `text` would silently miss what the in-process scan finds. Revisit when the
-store is an authoritative index of the graph rather than a lossy projection of it.
+store is an authoritative index of the graph rather than a lossy projection of it. (The workspace
+search is the opposite case: its stored text *is* the chunk, so its lexical leg is the backend's
+`keyword_search`, and only the fusion stays here.)
 
 ---
 
 ## Collection configuration (on the consumer card)
 
 ```python
-PlanningTool(vector_store=VectorStoreParam(backend="weaviate", tenant="team-42"))
+PlanningTool(vector_store=VectorStoreParam(backend="weaviate", tenant="acme"))  # tenant is optional
 ```
 
 | `VectorStoreParam` field | Type | Default | Meaning |
 |---|---|---|---|
 | `dimension` | `int` (≥1) | `1536` | Embedding vector dimensionality. Must be the native width of a known `embedding_model`; a mismatch is refused when the card binds. |
 | `backend` | `str` | **follows the environment** | A registered backend name (`inmemory` / `weaviate` / `qdrant` / any third-party). Defaults via `default_backend()`: the highest-priority provisioned store, else `inmemory`. External backends require their extra (e.g. `akgentic-tool[qdrant]`). See [Pluggable backends](#pluggable-backends). |
-| `tenant` | `str \| None` | `None` | Weaviate tenant id for multi-tenancy — normally the workspace or team id. |
+| `tenant` | `str \| None` | `None` | Optional. On Weaviate every class is multi-tenant, and a card without a tenant writes the `default` tenant. Cards with different tenants, or none, can write one class, and each sees only its own partition; `team_id` isolates teams within a partition. The only refusal is an existing plain (not multi-tenant) class: its consumer degrades with one WARNING at bind, and the remedy is to delete the class so it is recreated multi-tenant — its vectors are derived and are rebuilt. On Qdrant `tenant` is a payload field with no default. A catalog card cannot carry a per-team id. |
 | `embedding_model` | `str` | `"text-embedding-3-small"` | The model that produces this collection's vectors. Known models (`text-embedding-3-small` 1536, `text-embedding-3-large` 3072, `text-embedding-ada-002` 1536) pin `dimension`; an unknown name — an Azure deployment — is accepted at any dimension. |
 | `embedding_provider` | `Literal["openai", "azure"]` | `"openai"` | The embedding API provider. |
 
@@ -434,6 +444,20 @@ position within its source, returned on a hit for reassembly and never filtered 
 default to `None`, and an entry that sets none of them is written exactly as it was before they
 existed. Both predicates are applied **before** `top_k`, in the cluster on Weaviate and before the
 cut in memory, so a scoped search returns a full `top_k` of its own entries.
+
+**What a `scope` and a `path_prefix` may hold.** Each rule refuses a character the backends read
+differently, so the same filter would mean two different things on two backends. Every backend
+raises `ValueError` with the same sentence:
+
+- A `path_prefix` cannot contain `*` or `?`.
+- A `path_prefix` cannot start with whitespace. Whitespace at its end, or inside it, is accepted.
+- A `scope` cannot start or end with whitespace. Whitespace inside it is accepted.
+
+Whitespace is read as Python's `str.strip` reads it, so a no-break space counts. The rules apply
+in `search`, `keyword_search` and `remove`, and `add` refuses an entry list holding a `scope` with
+edge whitespace before it writes anything. `workspace_rag_search` answers a refused prefix with
+the same sentence rather than raising. An empty `path_prefix` filters nothing on every backend, so
+it also matches an entry without a `path`.
 
 ### Embedding belongs to the consumer, not to the store
 
@@ -475,26 +499,41 @@ WeaviateBackend(client=_weaviate_client(weaviate_url(), weaviate_api_key()), tea
 **Why it is there.** An in-memory collection dies with its actor; a Weaviate collection does not.
 When a team is deleted its vectors stay in the cluster, and until now nothing on the object said
 who had produced them — there was no filter that could find them, so they were unreachable
-garbage accumulating in a shared cluster. `team_id` is the handle a cleanup process needs.
+garbage accumulating in a shared cluster. `team_id` is that handle, and every team-scoped query
+filters on it.
 
 A backend built without a `team_id` still writes the property, as the empty string, so the schema
-is uniform and a sweep never has to reason about objects that predate the field or come from an
-unattributed writer. **The workspace is such a writer**: its backend is deliberately built with `team_id=None`, so that
-a chunk's identity is a property of the *tree* rather than of whichever actor indexed it — and every
-`workspace_chunks` row carries `""`. The mandatory `scope` bounds those rows instead.
+is uniform and every object carries it, an unattributed writer's included. Only a hand-built
+backend is such a writer: every consumer, the workspace included, passes its real team. On
+`workspace_chunks` the team is stamped but filtered by nothing; the mandatory `scope` bounds those
+rows instead.
 
 **Every object's id is derived, like Qdrant's point ids.** `add` passes each object a `uuid` from
-`stable_object_id(team_id, tenant, ref_id)` in `protocol.py` — the backend's team, the tenant the
-object is written to, and its `ref_id`. The client replaces an object whose uuid already exists and
-mints a UUIDv4 when none is given, so before this every re-add of a chunk left one more copy. On a
-team-scoped collection the team is inside the id, so two teams writing one `ref_id` stay two
-objects; on the shared collection a team-less writer's id carries `""`, and every lifetime of a tree
-writes the same object.
+`row_object_id(collection, team_id, tenant, ref_id)` in `protocol.py` — the backend's team, the
+tenant the object is written to (`default` when the card names none), and its `ref_id`. The client
+replaces an object whose uuid already exists and mints a UUIDv4 when none is given, so before this
+every re-add of a chunk left one more copy. On a team-scoped collection the team is inside the id,
+so two teams writing one `ref_id` stay two objects; on the shared collection the team is dropped
+from the id whoever writes, so two teams indexing one tree write the same object.
+
+**A new class gets one self-provided named vector, `default`.** A class created before that holds
+the legacy unnamed vector, and a cluster may hold both shapes. `add` passes a bare vector and
+`search` names no target vector, and both shapes accept that; an integration test against a real
+Weaviate (`tests/vector_store/test_weaviate_integration.py`) proves it on each.
+
+**A failed write raises; a plain class never gets that far.** The client does not raise on a
+rejected object, it collects it in the batch's `failed_objects`; `add` reads that list after the
+batch closes and raises `RuntimeError` with the count, the collection and the first failure's
+message. Every class this backend creates is multi-tenant, and the card's tenant (`default` when it
+names none) is provisioned. Binding to an existing class first reads its `multi_tenancy_config` and
+refuses a plain class whatever the card says, since Weaviate cannot convert a class to
+multi-tenancy: the refusal shows up once at bind rather than as a stream of failed inserts, and the
+remedy is to delete the class so the next bind recreates it.
 
 **And read back on every query — but not on every collection.** Collection names are module
-constants, so every team on a cluster shares the same collections and multi-tenancy is off unless a
-deployment turns it on. Which of them the team predicate applies to is **a property the collection
-declares**, not a backend-wide invariant:
+constants, so every team on a cluster shares the same collections; the tenant partitions storage
+and `team_id` partitions a tenant. Which collections the team predicate applies to is **a property
+the collection declares**, not a backend-wide invariant:
 
 | Collection | Team-scoped? | Why |
 |---|---|---|
@@ -513,11 +552,9 @@ may add to at runtime is the same hazard in another shape.
 
 | Method | Filter on a team-scoped collection | Filter on a shared collection |
 |---|---|---|
-| `add` | stamps `team_id`; the object's `uuid` includes the team | stamps the backend's `team_id`, and nothing filters on it — for the workspace, whose backend is built with no team, that is `""` |
+| `add` | stamps `team_id`; the object's `uuid` includes the team | stamps the backend's `team_id`, and nothing filters on it; the object's `uuid` leaves the team out |
 | `search` | `team_id == <backend's own>`, plus `scope` / `path` legs, passed to the cluster as `filters=` so it applies **before** `limit` | the `scope` and `path` legs alone; **`scope` is mandatory** |
 | `remove` | `ref_id IN (...)` **AND** `team_id == <backend's own>` | `ref_id IN (...)` **AND** `scope == <argument>`; **`scope` is mandatory** |
-| `delete_by_team(collection, team_id)` | `team_id == <argument>` — the backend's own is deliberately *not* anded on | **refused**, before any cluster call |
-| `list_collections()` | none; a collection name identifies no team | none |
 
 `remove` needs both legs on a team-scoped collection. `ref_id` alone deletes the matching object of
 every team on the cluster, and reference ids collide across teams by construction — planning ids are
@@ -533,12 +570,6 @@ was added to fix. `search` and `remove` therefore raise `ValueError` for a share
 `scope`, on **all three** backends. The in-memory one has no team predicate to lose and carries the
 guard anyway: one team may hold two `WorkspaceTool` cards on two trees.
 
-**`delete_by_team` refuses a shared collection**, in both cluster backends, before any client call. On
-one, `team_id` records only who wrote the row, so a sweeper pointed at `workspace_chunks` would delete
-rows another live team is still reading, from a tree that still exists. The guard reads a module-level
-fact rather than the backend's own bookkeeping, which is why it still bites on the administrative
-backend a sweeper builds — one that has created no collection at all.
-
 **A backend with no `team_id` cannot query a team-scoped collection** — `search` and `remove` raise
 `ValueError` rather than filtering on something. Filtering on `""` would not be a safe default: `""`
 is a real value in the data, written by `add` for a team-less writer, so a query filtering on it would
@@ -549,8 +580,8 @@ here, so the backend refuses instead of making one. `team_id=""` is refused on t
 weakening it: on a shared collection there is no identity to invent, because the boundary is the
 scope. So a team-less backend can search `workspace_chunks` and still cannot search `planning`.
 
-Writing without a team is still allowed, and the asymmetry is deliberate: `""` on a stored object is
-a value a sweeper can find and act on, whereas `""` in a *query* is an invented identity.
+Writing without a team is still allowed, and the asymmetry is deliberate: `""` on a stored object
+keeps the schema uniform, whereas `""` in a *query* is an invented identity.
 
 In a running deployment the raise is unreachable — `VectorStoreActor` always passes
 `str(self.team_id)`, and an actor's `team_id` is a UUID defaulted at construction. It guards
@@ -559,52 +590,62 @@ hand-built backends.
 `SearchHit` still does not expose `team_id`; the boundary is applied in the query, not reported in
 the result.
 
-### Reaping a deleted team
+### Filter properties match whole values
 
-Two methods sit outside the `VectorStoreService` protocol because they are cluster
-administration, not vector storage — the in-memory backend has no equivalent and needs none:
+Every class this backend creates declares its five filter properties (`ref_type`, `ref_id`,
+`team_id`, `scope` and `path`) with field tokenisation. A filter on any of them matches the whole
+stored value, and `path_prefix` matches from the start of the value, in `search` and
+`keyword_search` alike. `text` keeps the server's default, which BM25 needs, and `ordinal` is an
+`INT`. The schema is declared in one place, `create_class` in `backends/weaviate.py`, and no class
+is created anywhere else.
 
-| Method | Purpose |
-|---|---|
-| `list_collections()` | Every collection name in the cluster, read from Weaviate rather than from this backend's own bookkeeping. |
-| `delete_by_team(collection, team_id)` | Delete every object in one collection stamped with `team_id`. Returns the number deleted. Raises `ValueError` if the collection is **shared across teams**, or if the cluster has no such collection. |
+Weaviate fixes a property's tokenisation when the property is created. **A class created by an
+older version of this backend** still binds and still answers. At bind it logs one warning per class
+per process, naming the command that rebuilds it:
 
-Both work on a backend that created nothing — which is the point, since the sweeper runs after
-the team and its actors are gone. **A sweep must skip the shared collections**, and the backend
-enforces that rather than trusting the loop to:
-
-```python
-from akgentic.tool.vector_store import close_all
-from akgentic.tool.vector_store.protocol import collection_is_team_scoped
-from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend, _weaviate_client
-
-backend = WeaviateBackend(client=_weaviate_client(WEAVIATE_URL, WEAVIATE_API_KEY))
-try:
-    for team_id in deleted_team_ids:
-        for collection in backend.list_collections():
-            if not collection_is_team_scoped(collection):
-                continue  # workspace_chunks belongs to a tree, not to a team
-            deleted = backend.delete_by_team(collection, team_id)
-            log.info("reaped %d objects from %s for team %s", deleted, collection, team_id)
-finally:
-    close_all()
+```bash
+python -m akgentic.tool.vector_store.backends.weaviate_migrate --url <cluster-url> --collection <Class>
 ```
 
-The `continue` is a courtesy that keeps the log honest. Dropping it does not cause damage: the call
-raises `ValueError` naming the collection before it reaches the cluster.
+The command rebuilds a class in place, keeping every object id, property and vector, so the result
+is indistinguishable from a class the backend creates. **It never re-embeds**: every vector is read
+back from the cluster and written unchanged, and an object read back without a vector stops the
+command before the class is deleted.
 
-A backend has no `close()` of its own: it does not own the connection. `close_all()` is
-process-level — it closes every client this process has cached, for every cluster — so it belongs
-at the end of a script or at process shutdown, where it also runs by itself through `atexit`, and it
-must not run while teams are live in the same process.
+**To run it:**
 
-On a **multi-tenant** collection the delete is scoped to the backend's tenant, so pass the tenant
-too when the deployment maps one tenant per team — `WeaviateBackend(client=..., tenant=team_id)`.
-`tenant` and `team_id` are independent: the tenant partitions storage, `team_id` is a property on
-the object, and a backend given both stamps its own `team_id` rather than the tenant name.
+1. **Stop every team on the cluster.** The command does not detect writers, and a write made while
+   it runs is lost.
+2. **Run it with `--dry-run`.** It prints, per class, the step it would take, and each tenant it
+   would read with that tenant's status and object count. It changes nothing.
+3. **Run it** without `--dry-run`.
 
-The sweeper process itself — what decides a team is deleted, and on what schedule — lives in the
-deployment layer, not in this package.
+| Option | Meaning |
+|---|---|
+| `--url` | The cluster URL. Required. |
+| `--api-key-env VAR` | The environment variable holding the API key; omit it for an unauthenticated cluster. No option takes the key itself, and the key is never printed. |
+| `--collection NAME` | A class to migrate; repeat it for several. Only the first letter is upper-cased (`planning` names `Planning`, `knowledgeGraph` names `KnowledgeGraph`), so give the rest of the name as Weaviate stores it. Without it: every class that warns at bind, every plain (not multi-tenant) class with the same outdated schema — the bind refuses such a class without a warning, and the command refuses it by name — plus every class a stopped run left a copy of. |
+| `--dry-run` | Report what a run would do, and change nothing. |
+
+- **Inactive tenants are refused by name.** Every tenant of the class the command reads must be
+  `ACTIVE` before anything is written, and so must every tenant of a copy a restart reads; the
+  command never activates one. Activate the tenants it names and run it again.
+- **A class that is not multi-tenant is refused by name**, as the backend refuses to bind one.
+  Without `--collection`, that refusal stops the run before anything is written; name the
+  classes to migrate instead.
+- **It is resumable.** Each class is rebuilt through a copy, `<Class>__migrating`, and the state of
+  the class and of its copy decides the next step. After any failure, fix the cause and run the
+  same command again.
+- **A copy beside a class that still needs rebuilding is redone only when it is part of that
+  class.** The command reads the object ids of both, tenant by tenant, and drops the copy only
+  when every id it holds is one the class holds. Otherwise it stops, keeps both, and says so.
+- **It stops at the first class that fails**, keeps that class's copy when there is one, and exits
+  `1`. Classes already rebuilt stay rebuilt, and later ones are left untouched. An error the
+  cluster returns while the command reads the classes stops it the same way, before anything is
+  written.
+- **A class that is up to date is not rebuilt.** With no copy beside it, it is not written to.
+  With a copy a stopped run left beside it, the copy is written back into it by object id, and
+  then deleted.
 
 ---
 

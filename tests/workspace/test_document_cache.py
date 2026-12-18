@@ -42,6 +42,7 @@ from akgentic.tool.workspace.documents.models import (
     DEFAULT_MAX_DOCUMENTS,
     EXTRACTOR_VERSION,
     DocumentExtract,
+    ExtractSummary,
     RagFile,
     RagStatus,
     evict_document_bodies,
@@ -128,6 +129,15 @@ def an_extract(path: str, body: str | None, source: str | None = None) -> Docume
     )
 
 
+def a_summary(body: str | None) -> ExtractSummary:
+    """What the eviction pass reads of one entry: its size, whether it has a body, its age."""
+    return ExtractSummary(
+        has_body=body is not None,
+        char_count=len(body) if body is not None else 0,
+        extracted_at=datetime.now(UTC),
+    )
+
+
 def watch(actor: WorkspaceActor) -> RecordingDocumentStore:
     """Record every write *actor* performs from now on — the one channel that persists."""
     return watch_store(actor)
@@ -140,6 +150,16 @@ class _ExtractWithExtraField(DocumentExtract):
     comparison would stay green against an enumerated rebuild naming every field
     that exists *today* — which is exactly the code that silently destroys the
     field added tomorrow.
+    """
+
+    extra_field: str = "sentinel"
+
+
+class _SummaryWithExtraField(ExtractSummary):
+    """The evictor's own input, carrying a field its body drop has never heard of.
+
+    The evictor drops a body on a summary since story 69-2; the copy-not-rebuild
+    rule applies there exactly as it did on the extract it used to take.
     """
 
     extra_field: str = "sentinel"
@@ -563,24 +583,24 @@ class TestMaxDocumentCharsCap:
 class TestEvictDocumentBodiesIsPure:
     def test_it_reports_every_path_it_touched(self) -> None:
         documents = {
-            "a.docx": an_extract("a.docx", "a" * 60),
-            "b.docx": an_extract("b.docx", "b" * 60),
+            "a.docx": a_summary("a" * 60),
+            "b.docx": a_summary("b" * 60),
         }
         assert evict_document_bodies(documents, max_documents=10, max_document_chars=100) == [
             "a.docx"
         ]
 
     def test_an_empty_map_is_a_no_op(self) -> None:
-        documents: dict[str, DocumentExtract] = {}
+        documents: dict[str, ExtractSummary] = {}
         assert evict_document_bodies(documents, max_documents=0, max_document_chars=0) == []
         assert documents == {}
 
     def test_a_bodiless_map_over_the_char_cap_terminates(self) -> None:
         # No bodied entry remains, so there is nothing left to drop — the loop
         # must exit rather than spin on a cap it can no longer satisfy.
-        documents = {"a.docx": an_extract("a.docx", None)}
+        documents = {"a.docx": a_summary(None)}
         assert evict_document_bodies(documents, max_documents=10, max_document_chars=0) == []
-        assert documents["a.docx"].markdown is None
+        assert documents["a.docx"].has_body is False
 
 
 # ---------------------------------------------------------------------------
@@ -593,12 +613,9 @@ class TestGoldenRule12BodyDrop:
         # An enumerated rebuild returns a plain ``DocumentExtract`` and fails
         # both assertions. A whole-model comparison would fail neither, which is
         # why this is the guard the rule prescribes.
-        documents: dict[str, DocumentExtract] = {
-            "a.docx": _ExtractWithExtraField(
-                path="a.docx",
-                source_sha=sha_of("a.docx"),
-                extractor_version=EXTRACTOR_VERSION,
-                markdown="a" * 60,
+        documents: dict[str, ExtractSummary] = {
+            "a.docx": _SummaryWithExtraField(
+                has_body=True,
                 char_count=60,
                 extracted_at=datetime.now(UTC),
             )
@@ -606,8 +623,8 @@ class TestGoldenRule12BodyDrop:
         evict_document_bodies(documents, max_documents=10, max_document_chars=10)
 
         survivor = documents["a.docx"]
-        assert survivor.markdown is None
-        assert isinstance(survivor, _ExtractWithExtraField)
+        assert survivor.has_body is False
+        assert isinstance(survivor, _SummaryWithExtraField)
         assert survivor.extra_field == "sentinel"
 
 

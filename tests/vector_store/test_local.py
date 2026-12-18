@@ -45,9 +45,10 @@ from akgentic.tool.vector_store.protocol import (
 )
 from akgentic.tool.vector_store.registry import BackendContext
 from akgentic.tool.vector_store.vector import VectorEntry
+from tests.vector_store.test_inmemory import TestKeywordSearch as _InMemoryKeywordSearch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 SHARED = "workspace_chunks"
 """The workspace's collection — shared across every team that indexes one tree."""
@@ -116,7 +117,7 @@ class TestTheBackendIsRegistered:
     def test_the_factory_builds_something_that_satisfies_the_service_protocol(
         self, tmp_path: Path
     ) -> None:
-        """The four methods ``VectorStoreService`` declares, with its signatures.
+        """The five methods ``VectorStoreService`` declares, with its signatures.
 
         ``isinstance`` against a non-runtime-checkable ``Protocol`` is not
         available, so the check is the one mypy makes structurally: the object is
@@ -136,21 +137,23 @@ class TestTheBackendIsRegistered:
         service.create_collection(TEAM_SCOPED, VectorStoreParam(dimension=2))
         service.add(TEAM_SCOPED, [entry("c1", scope=None, path=None, ordinal=None)])
         result = service.search(TEAM_SCOPED, [1.0, 0.0], 5)
+        keyword = service.keyword_search(TEAM_SCOPED, "BODY", 5)
         service.remove(TEAM_SCOPED, ["c1"])
 
         assert isinstance(built, LocalBackend)
         assert result.status is CollectionStatus.READY
         assert [hit.ref_id for hit in result.hits] == ["c1"]
+        assert [hit.ref_id for hit in keyword.hits] == ["c1"]
 
     def test_it_adds_no_method_to_the_protocol_it_implements(self) -> None:
-        """No fifth verb: the registry's contract is four methods (ADR-051 Decision 7)."""
+        """No sixth verb: the registry's contract is five methods (ADR-051 Decision 7)."""
         public = {
             name
             for name in vars(LocalBackend)
             if not name.startswith("_") and callable(getattr(LocalBackend, name, None))
         }
 
-        assert public == {"create_collection", "add", "remove", "search"}
+        assert public == {"create_collection", "add", "remove", "search", "keyword_search"}
 
     def test_it_declares_no_actor_state_and_implements_no_snapshot(self) -> None:
         """A ``get_state`` pair would be a claim the store actor acts on every mutation."""
@@ -1038,3 +1041,41 @@ class TestTheOtherConsumersAreUntouched:
                     hits.append(f"{source.name}:{node.lineno}")
 
         assert hits == [], f"{package} imports the file-backed backend: {hits}"
+
+
+##
+## keyword_search — the in-memory rule, under the hold search takes
+##
+
+
+class TestKeywordSearch(_InMemoryKeywordSearch):
+    """Every in-memory ``keyword_search`` spec, over files — plus what files add.
+
+    Inherited, so the two backends are held to one behaviour by construction: the
+    rule is ``inmemory._keyword_hits`` on both, and a local-only drift (a predicate
+    passed differently, a hold not taken) turns an inherited spec red here.
+    """
+
+    @pytest.fixture()
+    def fresh(self, tmp_path: Path) -> Callable[[], VectorStoreService]:
+        """One more backend over the same root — another instance, the same files."""
+        return lambda: LocalBackend(root=str(tmp_path))
+
+    @pytest.fixture()
+    def two_instances(self, tmp_path: Path) -> tuple[VectorStoreService, VectorStoreService]:
+        """Two teams: each team's ``#VectorStore`` files its index under its own tree."""
+        return (
+            LocalBackend(root=str(tmp_path / "team-a.akgentic")),
+            LocalBackend(root=str(tmp_path / "team-b.akgentic")),
+        )
+
+    def test_a_keyword_search_sees_another_instances_write(self, tmp_path: Path) -> None:
+        """B reloads on the moved stamp before it matches, as its ``search`` does."""
+        reader = backend_over(tmp_path, SHARED)
+        assert reader.keyword_search(SHARED, "invoice", 5, scope=SCOPE).hits == []
+
+        writer = backend_over(tmp_path, SHARED)
+        writer.add(SHARED, [entry("c1", text="the invoice total")])
+
+        hits = reader.keyword_search(SHARED, "invoice", 5, scope=SCOPE).hits
+        assert [hit.ref_id for hit in hits] == ["c1"]

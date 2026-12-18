@@ -1,7 +1,7 @@
 """Unit tests for WeaviateBackend with mocked Weaviate client.
 
 Covers: protocol compliance, create_collection (idempotent), add, remove,
-search, multi-tenancy, team_id metadata and team-scoped cleanup, and the
+search, multi-tenancy, team_id metadata, and the
 client-taking constructor (the shared client, separate bookkeeping, and the
 per-call batch context). The client cache itself is specified in
 ``test_client.py``.
@@ -10,9 +10,11 @@ per-call batch context). The client cache itself is specified in
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
     # Only under TYPE_CHECKING: at runtime the mock ``weaviate`` module must be
     # installed into ``sys.modules`` before this module is imported.
     from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-    from akgentic.tool.vector_store.protocol import VectorStoreConfig
+    from akgentic.tool.vector_store.protocol import VectorStoreConfig, VectorStoreParam
 
 # ---------------------------------------------------------------------------
 # Recording Filter double
@@ -95,10 +97,11 @@ def _make_mock_weaviate_module() -> MagicMock:
 
     # weaviate.classes.config
     mock_config = MagicMock()
-    mock_config.Configure.Vectorizer.none.return_value = "none_vectorizer"
+    mock_config.Configure.Vectors.self_provided.return_value = "self_provided_vectors"
     mock_config.Configure.multi_tenancy.return_value = "multi_tenancy_config"
     mock_config.DataType.TEXT = "TEXT"
     mock_config.DataType.INT = "INT"
+    mock_config.Tokenization.FIELD = "FIELD"
     mock_config.Property = MagicMock(side_effect=lambda **kw: kw)
     mock_weaviate.classes = MagicMock()
     mock_weaviate.classes.config = mock_config
@@ -126,6 +129,7 @@ def _install_mock_weaviate() -> tuple[MagicMock, MagicMock]:
     """
     mock_weaviate = _make_mock_weaviate_module()
     mock_client = mock_weaviate.connect_to_custom.return_value
+    mock_client.collections.get.return_value = _collection()
 
     modules = {
         "weaviate": mock_weaviate,
@@ -167,13 +171,40 @@ def _make_entry(
     text: str = "hello",
     vector: list[float] | None = None,
 ) -> MagicMock:
-    """Return a mock VectorEntry."""
+    """Return a mock VectorEntry, with no ``scope``, as a ``VectorEntry`` defaults to."""
     entry = MagicMock()
     entry.ref_id = ref_id
     entry.ref_type = ref_type
     entry.text = text
     entry.vector = vector if vector is not None else [0.1, 0.2, 0.3]
+    entry.scope = None
     return entry
+
+
+def _set_class_multi_tenant(mock_client: MagicMock, *, enabled: bool) -> None:
+    """Give the existing class a real ``multi_tenancy_config.enabled`` bool."""
+    config = mock_client.collections.get.return_value.config.get.return_value
+    config.multi_tenancy_config.enabled = enabled
+
+
+def _collection() -> MagicMock:
+    """A collection whose ``with_tenant`` handle is itself, so one fake serves both.
+
+    Every bind caches ``base.with_tenant(tenant)``, and operations run on that
+    handle; without this, a fake wired on the base would never be reached.
+    """
+    collection = MagicMock()
+    collection.with_tenant.return_value = collection
+    return collection
+
+
+def _wire_batch(collection: MagicMock) -> MagicMock:
+    """Wire a batch context manager onto *collection* and return the batch."""
+    batch = MagicMock()
+    collection.batch.dynamic.return_value.__enter__ = MagicMock(return_value=batch)
+    collection.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
+    collection.batch.failed_objects = []
+    return batch
 
 
 # ---------------------------------------------------------------------------
@@ -226,8 +257,8 @@ class TestCreateCollection:
     """AC1, AC3: VectorStoreService compliance and idempotent creation."""
 
     def test_creates_collection_with_correct_config(self) -> None:
-        """Collection created with cosine distance and no vectorizer."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
+        """Collection created with one self-provided named vector, not the deprecated vectorizer."""
+        mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
@@ -238,8 +269,11 @@ class TestCreateCollection:
         backend.create_collection("test_col", config)
 
         mock_client.collections.create.assert_called_once()
-        call_kwargs = mock_client.collections.create.call_args
-        assert call_kwargs[1]["name"] == "test_col" or call_kwargs[0][0] == "test_col"
+        call_kwargs = mock_client.collections.create.call_args.kwargs
+        assert call_kwargs["name"] == "test_col"
+        mock_weaviate.classes.config.Configure.Vectors.self_provided.assert_called_once_with()
+        assert call_kwargs["vector_config"] == "self_provided_vectors"
+        assert "vectorizer_config" not in call_kwargs
 
     def test_idempotent_second_call(self) -> None:
         """Second call with same name is a no-op."""
@@ -253,12 +287,155 @@ class TestCreateCollection:
         config = VectorStoreParam(dimension=384)
         backend.create_collection("test_col", config)
 
-        # Now simulate exists=True
+        # Now simulate exists=True, on the multi-tenant class the first call created
         mock_client.collections.exists.return_value = True
+        _set_class_multi_tenant(mock_client, enabled=True)
         mock_client.collections.create.reset_mock()
         backend.create_collection("test_col", config)
 
         mock_client.collections.create.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Test: an existing class's tenancy mode is checked at bind
+# ---------------------------------------------------------------------------
+
+
+def _existing_class(*, enabled: bool) -> tuple[MagicMock, MagicMock]:
+    """Return (client, collection) for a class that exists with the given tenancy mode."""
+    _mock_weaviate, mock_client = _install_mock_weaviate()
+    mock_client.collections.exists.return_value = True
+    mock_collection = _collection()
+    mock_client.collections.get.return_value = mock_collection
+    _set_class_multi_tenant(mock_client, enabled=enabled)
+    return mock_client, mock_collection
+
+
+def _backend_and_param(
+    mock_client: MagicMock, *, tenant: str | None, team_id: str | None = None
+) -> tuple[WeaviateBackend, VectorStoreParam]:
+    """Build a backend and the param naming *tenant* (or none) to bind it with."""
+    from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
+    from akgentic.tool.vector_store.protocol import VectorStoreParam
+
+    return WeaviateBackend(client=mock_client, team_id=team_id), VectorStoreParam(tenant=tenant)
+
+
+def _bind(
+    mock_client: MagicMock, *, tenant: str | None, team_id: str | None = None
+) -> WeaviateBackend:
+    """Build a backend and bind ``col1`` with a card naming *tenant* (or none)."""
+    backend, param = _backend_and_param(mock_client, tenant=tenant, team_id=team_id)
+    backend.create_collection("col1", param)
+    return backend
+
+
+def _assert_unbound(backend: WeaviateBackend, mock_collection: MagicMock) -> None:
+    """A refused collection is recorded nowhere, and a write to it never reaches a batch."""
+    assert "col1" not in backend._collection_tenants
+    assert not backend._collection_handles
+    with pytest.raises(ValueError, match="Collection 'col1' does not exist"):
+        backend.add("col1", [_make_entry()])
+    mock_collection.batch.dynamic.assert_not_called()
+
+
+class TestExistingClassTenancyIsChecked:
+    """An existing multi-tenant class binds under the card's tenant; a plain one is refused."""
+
+    def test_a_multi_tenant_class_and_a_tenant_agree(self) -> None:
+        mock_client, mock_collection = _existing_class(enabled=True)
+
+        backend = _bind(mock_client, tenant="acme")
+
+        assert backend._collection_handles["col1"] is mock_collection
+        assert backend._collection_tenants["col1"] == "acme"
+        mock_collection.tenants.create.assert_called_once_with(["Tenant(acme)"])
+        # One handle for the read, the provisioning and the cache, never two.
+        mock_client.collections.get.assert_called_once_with("col1")
+        mock_collection.with_tenant.assert_called_once_with("acme")
+        mock_client.collections.create.assert_not_called()
+
+    def test_a_multi_tenant_class_binds_a_caller_without_a_tenant_under_default(self) -> None:
+        from akgentic.tool.vector_store.protocol import row_object_id
+
+        mock_client, mock_collection = _existing_class(enabled=True)
+        batch = _wire_batch(mock_collection)
+        # The tenant may already exist: the provisioning failure is swallowed.
+        mock_collection.tenants.create.side_effect = RuntimeError("tenant already exists")
+
+        backend = _bind(mock_client, tenant=None, team_id="team-42")
+
+        assert "col1" in backend._collection_handles
+        assert backend._collection_tenants["col1"] == "default"
+        mock_collection.tenants.create.assert_called_once_with(["Tenant(default)"])
+
+        backend.add("col1", [_make_entry(ref_id="r1")])
+
+        mock_collection.with_tenant.assert_called_once_with("default")
+        assert batch.add_object.call_args.kwargs["uuid"] == row_object_id(
+            "col1", "team-42", "default", "r1"
+        )
+
+    def test_two_tenants_coexist_on_one_class(self) -> None:
+        """A tenant-less card and a named one share a class, each in its own partition."""
+        mock_client, mock_collection = _existing_class(enabled=True)
+        handles = {tenant: _collection() for tenant in ("default", "acme")}
+        batches = {tenant: _wire_batch(handle) for tenant, handle in handles.items()}
+        mock_collection.with_tenant.side_effect = handles.__getitem__
+
+        tenantless = _bind(mock_client, tenant=None, team_id="team-42")
+        acme = _bind(mock_client, tenant="acme", team_id="team-42")
+        tenantless.add("col1", [_make_entry(ref_id="r1")])
+        acme.add("col1", [_make_entry(ref_id="r1")])
+
+        [default_call] = batches["default"].add_object.call_args_list
+        [acme_call] = batches["acme"].add_object.call_args_list
+        assert default_call.kwargs["uuid"] != acme_call.kwargs["uuid"]
+
+    @pytest.mark.parametrize("tenant", [None, "acme"])
+    def test_a_plain_class_is_refused_whatever_the_card_says(self, tenant: str | None) -> None:
+        mock_client, mock_collection = _existing_class(enabled=False)
+        backend, param = _backend_and_param(mock_client, tenant=tenant)
+
+        with pytest.raises(ValueError) as refused:
+            backend.create_collection("col1", param)
+
+        message = str(refused.value)
+        assert "'col1'" in message
+        assert "plain (not multi-tenant)" in message
+        assert "delete the class so that it is recreated multi-tenant" in message
+        assert "rebuilt" in message
+        # The 64-1 advice to align the card's tenant is withdrawn.
+        assert "to match every other card that writes this class" not in message
+        assert "set `tenant`" not in message
+        assert "remove `tenant`" not in message
+        mock_collection.tenants.create.assert_not_called()
+        _assert_unbound(backend, mock_collection)
+
+    def test_a_new_class_makes_no_config_read(self) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+        mock_collection = mock_client.collections.get.return_value
+
+        backend = _bind(mock_client, tenant="acme")
+
+        mock_client.collections.create.assert_called_once()
+        mock_collection.config.get.assert_not_called()
+        assert "col1" in backend._collection_handles
+        assert backend._collection_tenants["col1"] == "acme"
+
+    def test_a_new_class_is_multi_tenant_for_a_tenant_less_card(self) -> None:
+        mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        backend = _bind(mock_client, tenant=None)
+
+        mock_weaviate.classes.config.Configure.multi_tenancy.assert_called_once_with(enabled=True)
+        create_kwargs = mock_client.collections.create.call_args.kwargs
+        assert create_kwargs["multi_tenancy_config"] == "multi_tenancy_config"
+        tenants = mock_client.collections.get.return_value.tenants
+        tenants.create.assert_called_once_with(["Tenant(default)"])
+        assert backend._collection_tenants["col1"] == "default"
 
 
 # ---------------------------------------------------------------------------
@@ -274,11 +451,12 @@ class TestAdd:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
         mock_batch = MagicMock()
         mock_collection.batch.dynamic.return_value.__enter__ = MagicMock(return_value=mock_batch)
         mock_collection.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
+        mock_collection.batch.failed_objects = []
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
         from akgentic.tool.vector_store.protocol import VectorStoreParam
@@ -308,6 +486,46 @@ class TestAdd:
         with pytest.raises(ValueError, match="does not exist"):
             backend.add("nonexistent", [entry])
 
+    def test_add_raises_when_the_batch_reports_failed_objects(self) -> None:
+        """The client collects a rejected object instead of raising; add raises for it."""
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+        mock_batch = _batch_for(mock_client)
+        mock_collection = mock_client.collections.get.return_value
+        mock_collection.batch.failed_objects = [
+            MagicMock(message="tenant not found"),
+            MagicMock(message="x"),
+        ]
+
+        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
+        from akgentic.tool.vector_store.protocol import VectorStoreParam
+
+        backend = WeaviateBackend(client=mock_client)
+        backend.create_collection("col1", VectorStoreParam())
+
+        with pytest.raises(RuntimeError) as failed:
+            backend.add("col1", [_make_entry(ref_id="r1"), _make_entry(ref_id="r2")])
+
+        message = str(failed.value)
+        assert "2 of 2" in message
+        assert "'col1'" in message
+        assert "tenant not found" in message
+        assert mock_batch.add_object.call_count == 2
+
+    def test_add_returns_when_the_batch_reports_none(self) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+        mock_batch = _batch_for(mock_client)
+
+        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
+        from akgentic.tool.vector_store.protocol import VectorStoreParam
+
+        backend = WeaviateBackend(client=mock_client)
+        backend.create_collection("col1", VectorStoreParam())
+
+        assert backend.add("col1", [_make_entry(ref_id="r1")]) is None
+        mock_batch.add_object.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # Test: remove (AC5)
@@ -322,7 +540,7 @@ class TestRemove:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
@@ -341,7 +559,7 @@ class TestRemove:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
@@ -381,7 +599,7 @@ class TestSearch:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         # Mock search result objects
@@ -409,7 +627,7 @@ class TestSearch:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         mock_obj = MagicMock()
@@ -433,7 +651,7 @@ class TestSearch:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
         mock_collection.query.near_vector.return_value = MagicMock(objects=[])
 
@@ -464,28 +682,26 @@ class TestSearch:
 
 
 class TestMultiTenancy:
-    """AC7: tenant is passed on all operations when configured."""
+    """AC7: the card's tenant is provisioned and every operation runs under it."""
 
     def test_collection_created_with_multi_tenancy(self) -> None:
-        """Multi-tenancy config passed when tenant is set."""
+        """A card naming a tenant creates the class multi-tenant and provisions that tenant."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_col = MagicMock()
-        mock_client.collections.get.return_value = mock_col
+        mock_col = mock_client.collections.get.return_value
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
         from akgentic.tool.vector_store.protocol import VectorStoreParam
 
-        backend = WeaviateBackend(client=mock_client, tenant="team-42")
-        config = VectorStoreParam(dimension=384)
-        backend.create_collection("col1", config)
+        backend = WeaviateBackend(client=mock_client)
+        backend.create_collection("col1", VectorStoreParam(dimension=384, tenant="workspace-99"))
 
         create_kwargs = mock_client.collections.create.call_args[1]
-        assert "multi_tenancy_config" in create_kwargs
-        mock_col.tenants.create.assert_called_once()
+        assert create_kwargs["multi_tenancy_config"] == "multi_tenancy_config"
+        mock_col.tenants.create.assert_called_once_with(["Tenant(workspace-99)"])
 
     def test_operations_scoped_to_tenant(self) -> None:
-        """get().with_tenant() is called for tenant-scoped backends."""
+        """add writes through the handle ``with_tenant()`` returned for the card's tenant."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
@@ -493,88 +709,31 @@ class TestMultiTenancy:
         mock_tenant_col = MagicMock()
         mock_col.with_tenant.return_value = mock_tenant_col
         mock_client.collections.get.return_value = mock_col
-
-        # Set up batch mock on tenant collection
-        mock_batch = MagicMock()
-        mock_tenant_col.batch.dynamic.return_value.__enter__ = MagicMock(return_value=mock_batch)
-        mock_tenant_col.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
+        mock_batch = _wire_batch(mock_tenant_col)
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
         from akgentic.tool.vector_store.protocol import VectorStoreParam
 
-        backend = WeaviateBackend(client=mock_client, tenant="team-42")
-        backend.create_collection("col1", VectorStoreParam())
+        backend = WeaviateBackend(client=mock_client)
+        backend.create_collection("col1", VectorStoreParam(tenant="workspace-99"))
+        backend.add("col1", [_make_entry()])
 
-        entry = _make_entry()
-        backend.add("col1", [entry])
-
-        mock_col.with_tenant.assert_called_with("team-42")
-        mock_batch.add_object.assert_called_once()
-
-    def test_tenant_from_collection_config(self) -> None:
-        """Tenant from VectorStoreParam.tenant is used when backend tenant is None."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = False
-        mock_col = MagicMock()
-        mock_client.collections.get.return_value = mock_col
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-        from akgentic.tool.vector_store.protocol import VectorStoreParam
-
-        backend = WeaviateBackend(client=mock_client)  # no tenant
-        config = VectorStoreParam(dimension=384, tenant="workspace-99")
-        backend.create_collection("col1", config)
-
-        create_kwargs = mock_client.collections.create.call_args[1]
-        assert "multi_tenancy_config" in create_kwargs
-        mock_col.tenants.create.assert_called_once()
-
-    def test_config_tenant_scoped_on_operations(self) -> None:
-        """Operations use per-collection tenant from VectorStoreParam, not backend."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = False
-
-        mock_col = MagicMock()
-        mock_tenant_col = MagicMock()
-        mock_col.with_tenant.return_value = mock_tenant_col
-        mock_client.collections.get.return_value = mock_col
-
-        # Set up batch mock on tenant collection
-        mock_batch = MagicMock()
-        mock_tenant_col.batch.dynamic.return_value.__enter__ = MagicMock(return_value=mock_batch)
-        mock_tenant_col.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-        from akgentic.tool.vector_store.protocol import VectorStoreParam
-
-        backend = WeaviateBackend(client=mock_client)  # no backend tenant
-        config = VectorStoreParam(tenant="workspace-99")
-        backend.create_collection("col1", config)
-
-        entry = _make_entry()
-        backend.add("col1", [entry])
-
-        mock_col.with_tenant.assert_called_with("workspace-99")
+        mock_col.with_tenant.assert_called_once_with("workspace-99")
         mock_batch.add_object.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
-# Test: team_id metadata and team-scoped cleanup
+# Test: team_id metadata
 # ---------------------------------------------------------------------------
 
 
 def _batch_for(mock_client: MagicMock) -> MagicMock:
-    """Wire a batch context manager onto the mock collection and return the batch."""
-    mock_collection = MagicMock()
-    mock_client.collections.get.return_value = mock_collection
-    mock_batch = MagicMock()
-    mock_collection.batch.dynamic.return_value.__enter__ = MagicMock(return_value=mock_batch)
-    mock_collection.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
-    return mock_batch
+    """Wire a batch context manager onto the client's collection and return the batch."""
+    return _wire_batch(mock_client.collections.get.return_value)
 
 
 class TestTeamIdMetadata:
-    """Every stored object carries the owning team's id, so a sweep can find it."""
+    """Every stored object carries the owning team's id, so a team-scoped query finds it."""
 
     def test_schema_declares_team_id_property(self) -> None:
         """create_collection declares team_id alongside ref_type/ref_id/text."""
@@ -616,23 +775,16 @@ class TestTeamIdMetadata:
             assert call[1]["properties"]["team_id"] == "team-42"
 
     def test_team_id_is_independent_of_tenant(self) -> None:
-        """A tenant-scoped backend still stamps its own team_id, not the tenant."""
+        """A card naming a tenant still stamps the backend's team_id, not the tenant."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-
-        mock_col = MagicMock()
-        mock_tenant_col = MagicMock()
-        mock_col.with_tenant.return_value = mock_tenant_col
-        mock_client.collections.get.return_value = mock_col
-        mock_batch = MagicMock()
-        mock_tenant_col.batch.dynamic.return_value.__enter__ = MagicMock(return_value=mock_batch)
-        mock_tenant_col.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
+        mock_batch = _batch_for(mock_client)
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
         from akgentic.tool.vector_store.protocol import VectorStoreParam
 
-        backend = WeaviateBackend(client=mock_client, tenant="workspace-99", team_id="team-42")
-        backend.create_collection("col1", VectorStoreParam())
+        backend = WeaviateBackend(client=mock_client, team_id="team-42")
+        backend.create_collection("col1", VectorStoreParam(tenant="workspace-99"))
         backend.add("col1", [_make_entry()])
 
         assert mock_batch.add_object.call_args[1]["properties"]["team_id"] == "team-42"
@@ -687,7 +839,7 @@ class TestTeamlessBackendCannotQuery:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
 
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
         mock_collection.query.near_vector.return_value = MagicMock(objects=[])
 
@@ -709,7 +861,6 @@ class TestTeamlessBackendCannotQuery:
         """`team_id=""` is not an identity; it must not slip past the guard."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_client.collections.get.return_value = MagicMock()
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
         from akgentic.tool.vector_store.protocol import VectorStoreParam
@@ -719,146 +870,6 @@ class TestTeamlessBackendCannotQuery:
 
         with pytest.raises(ValueError, match="without a team_id"):
             backend.search("col1", [0.1], top_k=5)
-
-    def test_cluster_administration_still_works_without_a_team(self) -> None:
-        """list_collections and delete_by_team need no team, and must stay usable.
-
-        This is what the guard must not break: a sweeper reaping a deleted team is
-        built with no team of its own.
-        """
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-        mock_client.collections.list_all.return_value = {"planning": object()}
-
-        mock_collection = MagicMock()
-        mock_collection.data.delete_many.return_value = MagicMock(successful=4)
-        mock_client.collections.get.return_value = mock_collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)  # no team_id
-
-        assert backend.list_collections() == ["planning"]
-        assert backend.delete_by_team("planning", "team-gone") == 4
-
-
-class TestDeleteByTeam:
-    """delete_by_team removes exactly the objects of one team."""
-
-    def test_deletes_with_team_id_equality_filter(self) -> None:
-        """delete_many is called with an equality filter on team_id."""
-        mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-
-        mock_collection = MagicMock()
-        mock_collection.data.delete_many.return_value = MagicMock(successful=7)
-        mock_client.collections.get.return_value = mock_collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        deleted = backend.delete_by_team("col1", "team-42")
-
-        mock_weaviate.classes.query.Filter.by_property.assert_called_with("team_id")
-        where = mock_collection.data.delete_many.call_args[1]["where"]
-        assert _legs(where) == [("team_id", "equal", "team-42")]
-        assert deleted == 7
-
-    def test_reaps_the_named_team_not_the_backends_own(self) -> None:
-        """A sweeper deletes the team in its argument — one leg, and it is not its own."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-
-        mock_collection = MagicMock()
-        mock_collection.data.delete_many.return_value = MagicMock(successful=4)
-        mock_client.collections.get.return_value = mock_collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client, team_id="team-sweeper")
-        assert backend.delete_by_team("col1", "team-gone") == 4
-
-        where = mock_collection.data.delete_many.call_args[1]["where"]
-        assert _legs(where) == [("team_id", "equal", "team-gone")]
-
-    def test_works_without_having_created_the_collection(self) -> None:
-        """A sweeper never created the collection — cluster existence is what counts."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-        mock_client.collections.get.return_value.data.delete_many.return_value = MagicMock(
-            successful=0
-        )
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        assert backend.delete_by_team("never_created", "team-42") == 0
-
-    def test_raises_when_collection_absent_from_cluster(self) -> None:
-        """delete_by_team raises ValueError when the cluster has no such collection."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = False
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        with pytest.raises(ValueError, match="does not exist"):
-            backend.delete_by_team("nonexistent", "team-42")
-
-    def test_returns_zero_when_cluster_reports_nothing(self) -> None:
-        """A delete result without a usable count degrades to 0, never raises."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-        mock_client.collections.get.return_value.data.delete_many.return_value = None
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        assert backend.delete_by_team("col1", "team-42") == 0
-
-    def test_scoped_to_tenant_when_configured(self) -> None:
-        """A tenant-scoped backend deletes inside its tenant."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = True
-
-        mock_col = MagicMock()
-        mock_tenant_col = MagicMock()
-        mock_tenant_col.data.delete_many.return_value = MagicMock(successful=3)
-        mock_col.with_tenant.return_value = mock_tenant_col
-        mock_client.collections.get.return_value = mock_col
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client, tenant="team-42")
-        assert backend.delete_by_team("col1", "team-42") == 3
-        mock_col.with_tenant.assert_called_with("team-42")
-
-
-class TestListCollections:
-    """list_collections enumerates the cluster, not the backend's bookkeeping."""
-
-    def test_lists_cluster_collections(self) -> None:
-        """Names come from client.collections.list_all()."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.list_all.return_value = {
-            "planning": object(),
-            "knowledge_graph": object(),
-        }
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        assert sorted(backend.list_collections()) == ["knowledge_graph", "planning"]
-
-    def test_lists_collections_never_created_here(self) -> None:
-        """A freshly-built backend reports collections it did not create."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.list_all.return_value = {"planning": object()}
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=mock_client)
-        assert backend.list_collections() == ["planning"]
 
 
 # ---------------------------------------------------------------------------
@@ -881,13 +892,13 @@ class TestBackendTakesAClient:
         assert backend._client is mock_client
 
     def test_url_and_api_key_left_the_signature(self) -> None:
-        """The constructor is (client, tenant, team_id) and nothing else."""
+        """The constructor is (client, team_id) and nothing else: the tenant is the card's."""
         _install_mock_weaviate()
 
         from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
 
         params = inspect.signature(WeaviateBackend.__init__).parameters
-        assert list(params) == ["self", "client", "tenant", "team_id"]
+        assert list(params) == ["self", "client", "team_id"]
 
     def test_the_backend_has_no_close(self) -> None:
         """It does not own the connection, so it cannot close it under the other consumers."""
@@ -951,10 +962,10 @@ class TestTwoBackendsShareOneClient:
         first, second = _two_backends_for_one_cluster()
         first.create_collection("col1", VectorStoreParam())
 
-        assert first._collections_created is not second._collections_created
+        assert first._collection_handles is not second._collection_handles
         assert first._collection_tenants is not second._collection_tenants
-        assert "col1" in first._collections_created
-        assert "col1" not in second._collections_created
+        assert "col1" in first._collection_handles
+        assert "col1" not in second._collection_handles
         with pytest.raises(ValueError, match="does not exist"):
             second.add("col1", [_make_entry()])
 
@@ -973,11 +984,12 @@ class TestTwoBackendsShareOneClient:
         mock_client.collections.create.assert_called_once()
 
         mock_client.collections.exists.return_value = True
+        _set_class_multi_tenant(mock_client, enabled=True)
         mock_client.collections.create.reset_mock()
         second.create_collection("col1", VectorStoreParam())
 
         mock_client.collections.create.assert_not_called()
-        assert "col1" in second._collections_created
+        assert "col1" in second._collection_handles
 
 
 # ---------------------------------------------------------------------------
@@ -1099,9 +1111,9 @@ def _recording_batch_contexts(
         contexts.append(context)
         return context
 
-    mock_collection = MagicMock()
+    mock_collection = mock_client.collections.get.return_value
     mock_collection.batch.dynamic.side_effect = dynamic
-    mock_client.collections.get.return_value = mock_collection
+    mock_collection.batch.failed_objects = []
     return mock_collection, contexts
 
 
@@ -1257,7 +1269,7 @@ class TestScopeAndPathPredicatesReachTheCluster:
         """Return (backend, mock_collection) with an empty near_vector result."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
         mock_collection.query.near_vector.return_value = MagicMock(objects=[])
         return _scoped_backend(mock_client), mock_collection
@@ -1322,7 +1334,7 @@ class TestScopeAndPathPredicatesReachTheCluster:
         """ref-ids, the team predicate and the scope predicate travel together."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         backend = _scoped_backend(mock_client)
@@ -1336,11 +1348,26 @@ class TestScopeAndPathPredicatesReachTheCluster:
             ("scope", "equal", "ws-1"),
         ]
 
+    def test_an_empty_path_prefix_sends_the_legs_no_prefix_sends(self) -> None:
+        """``""`` filters nothing, so a row without a ``path`` is still matched."""
+        backend, mock_collection = self._empty_search_backend()
+
+        backend.search("col1", [0.1, 0.2], top_k=5, scope="ws-1", path_prefix="")
+        backend.search("col1", [0.1, 0.2], top_k=5, scope="ws-1")
+        backend.remove("col1", ["r1"], scope="ws-1", path_prefix="")
+        backend.remove("col1", ["r1"], scope="ws-1")
+
+        searched = [c[1]["filters"] for c in mock_collection.query.near_vector.call_args_list]
+        removed = [c[1]["where"] for c in mock_collection.data.delete_many.call_args_list]
+        no_prefix = [("team_id", "equal", "team-42"), ("scope", "equal", "ws-1")]
+        assert _legs(searched[0]) == _legs(searched[1]) == no_prefix
+        assert _legs(removed[0]) == _legs(removed[1])
+
     def test_remove_without_predicates_is_unchanged(self) -> None:
         """The existing two-leg removal is exactly what it was."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         backend = _scoped_backend(mock_client)
@@ -1374,7 +1401,7 @@ class TestScopeReadBackOntoHits:
         """Run a search against a single object carrying *properties*."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
 
         mock_obj = MagicMock()
@@ -1427,7 +1454,7 @@ class TestPathPrefixWildcardsAreRefused:
         """Return (team-scoped backend, mock collection) with ``col1`` created."""
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
-        mock_collection = MagicMock()
+        mock_collection = _collection()
         mock_client.collections.get.return_value = mock_collection
         mock_collection.query.near_vector.return_value = MagicMock(objects=[])
         return _scoped_backend(mock_client), mock_collection
@@ -1589,20 +1616,33 @@ class TestTheDependencyGuard:
 
 
 class TestCollectionHandleCache:
-    """One ``Collection`` per (name, tenant): the vendor mints a new one per call."""
+    """One ``Collection`` per bound name: the vendor mints a new one per call.
 
-    def test_two_operations_on_one_collection_fetch_one_handle(self) -> None:
+    The bind fetches the handle and caches it, so the counts below run from
+    before the bind: a later operation fetches nothing.
+    """
+
+    def test_a_new_class_bind_and_its_adds_fetch_one_handle(self) -> None:
         _mock_weaviate, mock_client = _install_mock_weaviate()
         mock_client.collections.exists.return_value = False
         _recording_batch_contexts(mock_client)
 
         backend = _scoped_backend(mock_client)
-        mock_client.collections.get.reset_mock()
-
         backend.add("col1", [_make_entry(ref_id="r1")])
         backend.add("col1", [_make_entry(ref_id="r2")])
 
         assert mock_client.collections.get.call_count == 1
+        assert set(backend._collection_handles) == {"col1"}
+
+    def test_an_existing_class_bind_and_its_add_fetch_one_handle(self) -> None:
+        mock_client, mock_collection = _existing_class(enabled=True)
+        _wire_batch(mock_collection)
+
+        backend = _bind(mock_client, tenant=None, team_id="team-42")
+        backend.add("col1", [_make_entry(ref_id="r1")])
+
+        assert mock_client.collections.get.call_count == 1
+        assert set(backend._collection_handles) == {"col1"}
 
     def test_a_second_collection_fetches_its_own_handle(self) -> None:
         _mock_weaviate, mock_client = _install_mock_weaviate()
@@ -1613,28 +1653,11 @@ class TestCollectionHandleCache:
 
         backend = _scoped_backend(mock_client)
         backend.create_collection("col2", VectorStoreParam())
-        mock_client.collections.get.reset_mock()
-
         backend.add("col1", [_make_entry(ref_id="r1")])
         backend.add("col2", [_make_entry(ref_id="r2")])
 
         assert mock_client.collections.get.call_count == 2
-
-    def test_the_same_collection_under_a_different_tenant_fetches_again(self) -> None:
-        """``with_tenant()`` returns a different Collection, so the tenant is in the key."""
-        _mock_weaviate, mock_client = _install_mock_weaviate()
-        mock_client.collections.exists.return_value = False
-        _recording_batch_contexts(mock_client)
-
-        backend = _scoped_backend(mock_client)
-        mock_client.collections.get.reset_mock()
-
-        backend.add("col1", [_make_entry(ref_id="r1")])
-        backend._collection_tenants["col1"] = "tenant-b"
-        backend.add("col1", [_make_entry(ref_id="r2")])
-
-        assert mock_client.collections.get.call_count == 2
-        assert set(backend._collection_handles) == {("col1", None), ("col1", "tenant-b")}
+        assert set(backend._collection_handles) == {"col1", "col2"}
 
     def test_the_cache_belongs_to_the_instance_not_the_class(self) -> None:
         """One backend instance per actor is the invariant the cache rests on."""
@@ -1644,8 +1667,6 @@ class TestCollectionHandleCache:
 
         first = _scoped_backend(mock_client)
         second = _scoped_backend(mock_client)
-        mock_client.collections.get.reset_mock()
-
         first.add("col1", [_make_entry(ref_id="r1")])
         second.add("col1", [_make_entry(ref_id="r2")])
 
@@ -1663,8 +1684,7 @@ def _backend_with(
 ) -> WeaviateBackend:
     """Build a backend that has created each named collection.
 
-    ``team_id=None`` builds the team-less kind — a hand-written script, or the
-    administrative backend a sweeper uses.
+    ``team_id=None`` builds the team-less kind, as a hand-written script would.
     """
     from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
     from akgentic.tool.vector_store.protocol import VectorStoreParam
@@ -1679,8 +1699,7 @@ def _empty_query_client() -> tuple[MagicMock, MagicMock]:
     """Return (client, collection) whose ``near_vector`` yields no objects."""
     _mock_weaviate, mock_client = _install_mock_weaviate()
     mock_client.collections.exists.return_value = False
-    mock_collection = MagicMock()
-    mock_client.collections.get.return_value = mock_collection
+    mock_collection = mock_client.collections.get.return_value
     mock_collection.query.near_vector.return_value = MagicMock(objects=[])
     return mock_client, mock_collection
 
@@ -1727,7 +1746,7 @@ class TestTheTeamLegFollowsTheCollection:
     def test_a_team_scoped_removal_names_the_team(self) -> None:
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        collection = MagicMock()
+        collection = _collection()
         client.collections.get.return_value = collection
         backend = _backend_with(client, "planning")
 
@@ -1742,7 +1761,7 @@ class TestTheTeamLegFollowsTheCollection:
         """The ref-id leg is still required: ids collide across scopes."""
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        collection = MagicMock()
+        collection = _collection()
         client.collections.get.return_value = collection
         backend = _backend_with(client, "workspace_chunks")
 
@@ -1777,7 +1796,7 @@ class TestATeamlessBackendAndTheSharedCollection:
     def test_it_can_remove_from_the_shared_collection(self) -> None:
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        collection = MagicMock()
+        collection = _collection()
         client.collections.get.return_value = collection
         backend = _backend_with(client, "workspace_chunks", team_id=None)
 
@@ -1799,7 +1818,7 @@ class TestATeamlessBackendAndTheSharedCollection:
     def test_it_still_cannot_remove_from_a_team_scoped_collection(self) -> None:
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        collection = MagicMock()
+        collection = _collection()
         client.collections.get.return_value = collection
         backend = _backend_with(client, "planning", team_id=None)
 
@@ -1829,7 +1848,7 @@ class TestASharedCollectionRefusesAnUnscopedQuery:
     def test_remove_refuses_before_reaching_the_cluster(self) -> None:
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        collection = MagicMock()
+        collection = _collection()
         client.collections.get.return_value = collection
         backend = _backend_with(client, "workspace_chunks")
 
@@ -1848,101 +1867,21 @@ class TestASharedCollectionRefusesAnUnscopedQuery:
         collection.query.near_vector.assert_called_once()
 
 
-class TestDeleteByTeamRefusesASharedCollection:
-    """A sweeper pointed at the workspace collection would reap a live team's rows."""
-
-    def test_it_refuses_before_any_cluster_call(self) -> None:
-        _mock_weaviate, client = _install_mock_weaviate()
-        client.collections.exists.return_value = True
-        collection = MagicMock()
-        client.collections.get.return_value = collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=client, team_id="team-42")
-
-        with pytest.raises(ValueError, match="workspace_chunks"):
-            backend.delete_by_team("workspace_chunks", "team-42")
-
-        client.collections.exists.assert_not_called()
-        collection.data.delete_many.assert_not_called()
-
-    def test_the_refusal_holds_on_an_administrative_backend(self) -> None:
-        """The only kind a sweeper has: no team of its own, no collection created here.
-
-        The guard consults a module-level fact rather than per-instance state, which
-        is precisely why it is not vacuous on this backend.
-        """
-        _mock_weaviate, client = _install_mock_weaviate()
-        client.collections.exists.return_value = True
-        collection = MagicMock()
-        client.collections.get.return_value = collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=client)  # no team_id, nothing created
-
-        with pytest.raises(ValueError, match="workspace_chunks"):
-            backend.delete_by_team("workspace_chunks", "team-42")
-
-        collection.data.delete_many.assert_not_called()
-
-    def test_a_team_scoped_collection_is_still_reaped(self) -> None:
-        _mock_weaviate, client = _install_mock_weaviate()
-        client.collections.exists.return_value = True
-        collection = MagicMock()
-        collection.data.delete_many.return_value = MagicMock(successful=4)
-        client.collections.get.return_value = collection
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=client)
-
-        assert backend.delete_by_team("planning", "team-42") == 4
-        assert _legs(collection.data.delete_many.call_args[1]["where"]) == [
-            ("team_id", "equal", "team-42")
-        ]
-
-    def test_list_collections_is_untouched_and_lists_the_shared_one(self) -> None:
-        """A collection name identifies no team, so enumeration needs no scoping."""
-        _mock_weaviate, client = _install_mock_weaviate()
-        client.collections.list_all.return_value = {
-            "planning": object(),
-            "workspace_chunks": object(),
-        }
-
-        from akgentic.tool.vector_store.backends.weaviate import WeaviateBackend
-
-        backend = WeaviateBackend(client=client)  # no team_id
-
-        assert sorted(backend.list_collections()) == ["planning", "workspace_chunks"]
-
-
 class TestEveryObjectHasAStableUuid:
     """``add`` names each object by the shared derivation, so a re-add replaces it.
 
     weaviate-client 4.16.2 replaces an object whose uuid already exists and mints
     a fresh UUIDv4 when none is given, so the ``uuid`` keyword *is* the object's
     identity. On a team-scoped collection the team is inside it, and so is the
-    tenant the object is actually written to.
+    tenant the object is actually written to: ``default`` for a card that names none.
     """
-
-    @staticmethod
-    def _batch(mock_client: MagicMock) -> MagicMock:
-        collection = MagicMock()
-        mock_client.collections.get.return_value = collection
-        collection.with_tenant.return_value = collection
-        batch = MagicMock()
-        collection.batch.dynamic.return_value.__enter__ = MagicMock(return_value=batch)
-        collection.batch.dynamic.return_value.__exit__ = MagicMock(return_value=False)
-        return batch
 
     def test_two_teams_writing_one_ref_id_to_planning_pass_two_uuids(self) -> None:
         from akgentic.tool.vector_store.protocol import stable_object_id
 
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        batch = self._batch(client)
+        batch = _batch_for(client)
         first = _backend_with(client, "planning", team_id="team-a")
         second = _backend_with(client, "planning", team_id="team-b")
 
@@ -1951,8 +1890,8 @@ class TestEveryObjectHasAStableUuid:
 
         uuids = [call.kwargs["uuid"] for call in batch.add_object.call_args_list]
         assert uuids == [
-            stable_object_id("team-a", None, "3"),
-            stable_object_id("team-b", None, "3"),
+            stable_object_id("team-a", "default", "3"),
+            stable_object_id("team-b", "default", "3"),
         ]
         assert uuids[0] != uuids[1]
 
@@ -1970,7 +1909,7 @@ class TestEveryObjectHasAStableUuid:
 
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        batch = self._batch(client)
+        batch = _batch_for(client)
         first = _backend_with(client, RAG_COLLECTION, team_id="team-a")
         second = _backend_with(client, RAG_COLLECTION, team_id="team-b")
 
@@ -1978,13 +1917,11 @@ class TestEveryObjectHasAStableUuid:
         second.add(RAG_COLLECTION, [_make_entry(ref_id="3")])
 
         uuids = [call.kwargs["uuid"] for call in batch.add_object.call_args_list]
-        assert uuids == [stable_object_id(None, None, "3"), stable_object_id(None, None, "3")]
-        assert uuids[0] == uuids[1]
-        # The team is still *stamped* — only the identity drops it, so a sweep and
-        # a team-scoped filter still find the row.
-        teams = [
-            call.kwargs["properties"]["team_id"] for call in batch.add_object.call_args_list
-        ]
+        expected = stable_object_id(None, "default", "3")
+        assert uuids == [expected, expected]
+        # The team is still *stamped* — only the identity drops it, so a
+        # team-scoped filter still finds the row.
+        teams = [call.kwargs["properties"]["team_id"] for call in batch.add_object.call_args_list]
         assert teams == ["team-a", "team-b"]
 
     def test_the_uuid_names_the_tenant_the_object_is_written_to(self) -> None:
@@ -1993,7 +1930,7 @@ class TestEveryObjectHasAStableUuid:
 
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        batch = self._batch(client)
+        batch = _batch_for(client)
         backend = WeaviateBackend(client=client, team_id="team-a")
         backend.create_collection("planning", VectorStoreParam(tenant="tenant-1"))
 
@@ -2005,7 +1942,7 @@ class TestEveryObjectHasAStableUuid:
     def test_a_re_add_by_one_backend_passes_the_same_uuid(self) -> None:
         _mock_weaviate, client = _install_mock_weaviate()
         client.collections.exists.return_value = False
-        batch = self._batch(client)
+        batch = _batch_for(client)
         backend = _backend_with(client, "planning", team_id="team-a")
 
         backend.add("planning", [_make_entry(ref_id="3")])
@@ -2013,3 +1950,398 @@ class TestEveryObjectHasAStableUuid:
 
         first, second = batch.add_object.call_args_list
         assert first.kwargs["uuid"] == second.kwargs["uuid"]
+
+
+# ---------------------------------------------------------------------------
+# keyword_search — BM25 on ``text``, under the filter search sends
+# ---------------------------------------------------------------------------
+
+
+def _bm25_client() -> tuple[MagicMock, MagicMock]:
+    """Return (client, collection) whose ``near_vector`` and ``bm25`` yield no objects."""
+    mock_client, mock_collection = _empty_query_client()
+    mock_collection.query.bm25.return_value = MagicMock(objects=[])
+    return mock_client, mock_collection
+
+
+def _bm25_object(ref_id: str, score: float | None) -> MagicMock:
+    obj = MagicMock()
+    obj.properties = {
+        "ref_type": "chunk",
+        "ref_id": ref_id,
+        "text": f"payment {ref_id}",
+        "scope": "u/t",
+        "path": f"docs/{ref_id}.md",
+        "ordinal": 4,
+    }
+    obj.metadata.score = score
+    return obj
+
+
+class TestKeywordSearch:
+    """What was *sent*: the filter, the property and the limit of the BM25 query.
+
+    That BM25 answers at all on a class ``create_collection`` made is a fact about
+    the server, proved in ``test_weaviate_integration.py``.
+    """
+
+    @pytest.mark.parametrize(
+        ("collection_name", "expected"),
+        [
+            (
+                "planning",
+                [
+                    ("team_id", "equal", "team-42"),
+                    ("scope", "equal", "u/t"),
+                    ("path", "like", "docs/*"),
+                ],
+            ),
+            ("workspace_chunks", [("scope", "equal", "u/t"), ("path", "like", "docs/*")]),
+        ],
+        ids=["team-scoped", "shared"],
+    )
+    def test_the_bm25_filter_is_the_one_search_sends(
+        self, collection_name: str, expected: list[tuple[str, str, Any]]
+    ) -> None:
+        """The isolation-parity spec: the BM25 ``filters=`` equals ``near_vector``'s.
+
+        The team leg is asserted positively on the team-scoped case and absent on
+        the shared one, so both sides being equally wrong cannot pass.
+        """
+        client, collection = _bm25_client()
+        backend = _backend_with(client, collection_name)
+
+        backend.search(collection_name, [0.1], top_k=5, scope="u/t", path_prefix="docs/")
+        backend.keyword_search(collection_name, "payment", 5, scope="u/t", path_prefix="docs/")
+
+        sent = _legs(collection.query.bm25.call_args[1]["filters"])
+        assert sent == _legs(collection.query.near_vector.call_args[1]["filters"])
+        assert sent == expected
+
+    def test_bm25_searches_the_text_property_only(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning")
+
+        backend.keyword_search("planning", "payment terms", 7)
+
+        kwargs = collection.query.bm25.call_args[1]
+        assert kwargs["query"] == "payment terms"
+        assert kwargs["query_properties"] == ["text"]
+        assert kwargs["limit"] == 7
+        sys.modules["weaviate.classes.query"].MetadataQuery.assert_any_call(score=True)
+
+    def test_a_bm25_score_is_carried_and_a_missing_one_is_one(self) -> None:
+        client, collection = _bm25_client()
+        collection.query.bm25.return_value = MagicMock(
+            objects=[_bm25_object("scored", 2.5), _bm25_object("unscored", None)]
+        )
+        backend = _backend_with(client, "planning")
+
+        hits = backend.keyword_search("planning", "payment", 5).hits
+
+        assert [(hit.ref_id, hit.score) for hit in hits] == [("scored", 2.5), ("unscored", 1.0)]
+        assert (hits[0].text, hits[0].scope, hits[0].path, hits[0].ordinal) == (
+            "payment scored",
+            "u/t",
+            "docs/scored.md",
+            4,
+        )
+
+    def test_a_blank_query_makes_no_call(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning")
+
+        result = backend.keyword_search("planning", " \t ", 5)
+
+        assert result.hits == []
+        collection.query.bm25.assert_not_called()
+
+    def test_a_teamless_backend_refuses_a_team_scoped_keyword_query(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "planning", team_id=None)
+
+        with pytest.raises(ValueError, match="without a team_id"):
+            backend.keyword_search("planning", "payment", 5)
+        collection.query.bm25.assert_not_called()
+
+    def test_a_shared_collection_refuses_an_unscoped_keyword_query(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client, "workspace_chunks")
+
+        with pytest.raises(ValueError, match="workspace_chunks"):
+            backend.keyword_search("workspace_chunks", "payment", 5)
+        collection.query.bm25.assert_not_called()
+
+    def test_a_collection_never_bound_raises(self) -> None:
+        client, collection = _bm25_client()
+        backend = _backend_with(client)
+
+        with pytest.raises(ValueError, match="does not exist"):
+            backend.keyword_search("planning", "payment", 5)
+        collection.query.bm25.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Filter properties match whole values: the schema
+# ---------------------------------------------------------------------------
+
+
+def _created_properties(mock_client: MagicMock) -> dict[str, dict[str, Any]]:
+    """The ``Property`` keyword sets of the one class ``create_collection`` created, by name."""
+    properties = mock_client.collections.create.call_args.kwargs["properties"]
+    return {prop["name"]: prop for prop in properties}
+
+
+class TestFilterPropertiesAreDeclaredWithFieldTokenisation:
+    """``create_class`` is the one schema, and every filter property is ``field`` in it."""
+
+    def test_exactly_the_five_filter_properties_carry_field(self) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        from akgentic.tool.vector_store.backends.weaviate import FILTER_PROPERTIES
+
+        _scoped_backend(mock_client)
+
+        by_name = _created_properties(mock_client)
+        assert FILTER_PROPERTIES == ("ref_type", "ref_id", "team_id", "scope", "path")
+        field = {name for name, prop in by_name.items() if prop.get("tokenization") == "FIELD"}
+        assert field == set(FILTER_PROPERTIES)
+        assert {by_name[name]["data_type"] for name in FILTER_PROPERTIES} == {"TEXT"}
+
+    def test_text_and_ordinal_carry_no_tokenization(self) -> None:
+        """``text`` keeps the server default keyword search needs; ``ordinal`` is an INT."""
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        _scoped_backend(mock_client)
+
+        by_name = _created_properties(mock_client)
+        assert set(by_name) == {"ref_type", "ref_id", "team_id", "scope", "path", "text", "ordinal"}
+        assert by_name["text"] == {"name": "text", "data_type": "TEXT"}
+        assert by_name["ordinal"] == {"name": "ordinal", "data_type": "INT"}
+
+    def test_create_collection_creates_through_create_class(self) -> None:
+        """The class a bind creates and the one ``create_class`` creates are the same call."""
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = False
+
+        from akgentic.tool.vector_store.backends.weaviate import create_class
+
+        _scoped_backend(mock_client)
+        create_class(mock_client, "col2")
+
+        by_bind, by_create_class = mock_client.collections.create.call_args_list
+        assert by_create_class.args == ()
+        assert by_create_class.kwargs == {**by_bind.kwargs, "name": "col2"}
+        assert by_create_class.kwargs["vector_config"] == "self_provided_vectors"
+        assert by_create_class.kwargs["multi_tenancy_config"] == "multi_tenancy_config"
+
+
+# ---------------------------------------------------------------------------
+# Filter properties match whole values: a class created by an older version
+# ---------------------------------------------------------------------------
+
+_WEAVIATE_LOGGER = "akgentic.tool.vector_store.backends.weaviate"
+
+
+@dataclass(frozen=True)
+class _DeclaredProperty:
+    """One property as a class config reads it back: a name and its tokenization."""
+
+    name: str
+    tokenization: str | None
+
+
+@dataclass(frozen=True)
+class _Declared:
+    """A class config reduced to what ``outdated_filter_properties`` reads."""
+
+    properties: list[_DeclaredProperty]
+
+
+def _schema(**tokenization: str | None) -> list[_DeclaredProperty]:
+    """The declared properties, each name mapped to its tokenization."""
+    return [_DeclaredProperty(name, value) for name, value in tokenization.items()]
+
+
+_OLDER_SCHEMA = _schema(
+    ref_type="WORD",
+    ref_id="WORD",
+    text="WORD",
+    team_id="WORD",
+    scope="WORD",
+    path="WORD",
+    ordinal=None,
+)
+_CURRENT_SCHEMA = _schema(
+    ref_type="FIELD",
+    ref_id="FIELD",
+    team_id="FIELD",
+    scope="FIELD",
+    path="FIELD",
+    text="WORD",
+    ordinal=None,
+)
+_PLANNING_SHAPED_SCHEMA = _schema(ref_type="WORD", ref_id="WORD", text="WORD", team_id="WORD")
+_FOREIGN_SCHEMA = _schema(title="WORD", scope="WORD", path="WORD")
+
+
+def _declare(mock_client: MagicMock, properties: list[_DeclaredProperty]) -> None:
+    """Give the existing class's config *properties*."""
+    config = mock_client.collections.get.return_value.config.get.return_value
+    config.properties = properties
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Every WARNING the backend module logged, as its formatted message."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _WEAVIATE_LOGGER and record.levelno == logging.WARNING
+    ]
+
+
+class TestOutdatedFilterProperties:
+    """The one rule the bind warning and the migration command share."""
+
+    @pytest.mark.parametrize(
+        ("properties", "expected"),
+        [
+            (_OLDER_SCHEMA, ("ref_type", "ref_id", "team_id", "scope", "path")),
+            (_CURRENT_SCHEMA, ()),
+            (_PLANNING_SHAPED_SCHEMA, ("ref_type", "ref_id", "team_id")),
+            (
+                _schema(ref_type="FIELD", ref_id="FIELD", team_id="FIELD", scope="WORD"),
+                ("scope",),
+            ),
+            (_FOREIGN_SCHEMA, ()),
+        ],
+        ids=["older", "current", "planning-shaped", "one-property", "not-this-backends"],
+    )
+    def test_it_names_each_declared_filter_property_not_on_field(
+        self, properties: list[_DeclaredProperty], expected: tuple[str, ...]
+    ) -> None:
+        """A name the class does not declare is not reported, and order is the tuple's."""
+        _install_mock_weaviate()
+
+        from akgentic.tool.vector_store.backends.weaviate import outdated_filter_properties
+
+        assert outdated_filter_properties(_Declared(properties)) == expected  # type: ignore[arg-type]
+
+
+class TestAnOlderClassWarnsAtBind:
+    """One WARNING per class per process, naming the command; the bind goes on."""
+
+    def test_two_backends_binding_one_older_class_warn_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        from akgentic.tool.vector_store.backends.weaviate import MIGRATE_COMMAND
+
+        _bind(mock_client, tenant=None, team_id="team-a")
+        _bind(mock_client, tenant="acme", team_id="team-b")
+
+        assert MIGRATE_COMMAND == "python -m akgentic.tool.vector_store.backends.weaviate_migrate"
+        assert _warnings(caplog) == [
+            "Weaviate class 'col1' was created by an older version of this backend. "
+            f"Migrate it with: {MIGRATE_COMMAND} --url <cluster-url> --collection col1"
+        ]
+
+    def test_each_older_class_warns_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        backend = _backend_with(mock_client, "col1", "col2", "col1")
+
+        warned = _warnings(caplog)
+        assert len(warned) == 2
+        assert "'col1'" in warned[0]
+        assert "'col2'" in warned[1]
+        assert set(backend._collection_handles) == {"col1", "col2"}
+
+    def test_a_class_whose_filter_properties_are_field_binds_silently(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=True)
+        _declare(mock_client, _CURRENT_SCHEMA)
+
+        _bind(mock_client, tenant="acme", team_id="team-a")
+
+        assert _warnings(caplog) == []
+
+    def test_an_older_class_still_binds(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, mock_collection = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+        batch = _wire_batch(mock_collection)
+
+        backend = _bind(mock_client, tenant="acme", team_id="team-a")
+        backend.add("col1", [_make_entry(ref_id="r1")])
+
+        assert len(_warnings(caplog)) == 1
+        mock_collection.tenants.create.assert_called_once_with(["Tenant(acme)"])
+        assert backend._collection_handles["col1"] is mock_collection
+        assert backend._collection_tenants["col1"] == "acme"
+        batch.add_object.assert_called_once()
+
+    def test_each_bind_reads_the_config_once(self) -> None:
+        mock_client, mock_collection = _existing_class(enabled=True)
+        _declare(mock_client, _OLDER_SCHEMA)
+
+        _bind(mock_client, tenant=None, team_id="team-a")
+        assert mock_collection.config.get.call_count == 1
+        _bind(mock_client, tenant=None, team_id="team-b")
+        assert mock_collection.config.get.call_count == 2
+
+    def test_a_plain_older_class_is_refused_before_it_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_WEAVIATE_LOGGER)
+        mock_client, _collection_handle = _existing_class(enabled=False)
+        _declare(mock_client, _OLDER_SCHEMA)
+        backend, param = _backend_and_param(mock_client, tenant=None)
+
+        with pytest.raises(ValueError, match="plain"):
+            backend.create_collection("col1", param)
+
+        assert _warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# Every query runs on the tenant handle the bind cached
+# ---------------------------------------------------------------------------
+
+
+class TestQueriesRunOnTheTenantHandle:
+    """A tenant handle distinct from the base, so a query on the wrong one is visible."""
+
+    @pytest.mark.parametrize("existing", [True, False], ids=["existing-class", "new-class"])
+    def test_search_keyword_search_and_remove_use_the_tenant_handle(self, existing: bool) -> None:
+        _mock_weaviate, mock_client = _install_mock_weaviate()
+        mock_client.collections.exists.return_value = existing
+        base = MagicMock(name="base")
+        tenant_handle = MagicMock(name="tenant-handle")
+        base.with_tenant.return_value = tenant_handle
+        base.config.get.return_value.multi_tenancy_config.enabled = True
+        tenant_handle.query.near_vector.return_value = MagicMock(objects=[])
+        tenant_handle.query.bm25.return_value = MagicMock(objects=[])
+        mock_client.collections.get.return_value = base
+
+        backend = _bind(mock_client, tenant="acme", team_id="team-42")
+        backend.search("col1", [0.1, 0.2], top_k=5)
+        backend.keyword_search("col1", "payment", 5)
+        backend.remove("col1", ["r1"])
+
+        base.with_tenant.assert_called_once_with("acme")
+        tenant_handle.query.near_vector.assert_called_once()
+        tenant_handle.query.bm25.assert_called_once()
+        tenant_handle.data.delete_many.assert_called_once()
+        base.query.near_vector.assert_not_called()
+        base.query.bm25.assert_not_called()
+        base.data.delete_many.assert_not_called()

@@ -5,7 +5,7 @@ import logging
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from akgentic.core.actor_address import ActorAddress
 from akgentic.core.agent import Akgent
@@ -66,7 +66,13 @@ def _score_label(task_id: int, keyword_ids: set[int], vector_scores: Mapping[int
     return "keyword match"
 
 
+# TaskCreate, TaskUpdate and UpdatePlan are filled in by the LLM through
+# ``update_planning``. Each one refuses an undeclared key, nested items included, so a
+# misspelt field or a request list put in the call gets a retry instead of being
+# silently dropped (issue #461).
 class TaskCreate(SerializableBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: int = Field(..., description="Unique identifier of the task.")
     status: TaskStatus = Field(..., description="Status of the task.")
     description: str = Field(
@@ -80,6 +86,8 @@ class TaskCreate(SerializableBaseModel):
 
 
 class TaskUpdate(SerializableBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: int = Field(..., description="Unique identifier of the task.")
     status: TaskStatus | None = Field(default=None, description="New status of the task.")
     description: str | None = Field(
@@ -106,6 +114,10 @@ class TaskUpdate(SerializableBaseModel):
 
 
 class Task(TaskCreate):
+    # Persisted in PlanManagerState.task_list: it must still load after a field is
+    # removed, so it does not inherit TaskCreate's ``forbid``.
+    model_config = ConfigDict(extra="ignore")
+
     output: str = Field(default="", description="Output or result of the task.")
     creator: str = Field(default="", description="Team member name who creates the task.")
     updated_at: datetime.datetime = Field(
@@ -115,6 +127,8 @@ class Task(TaskCreate):
 
 
 class UpdatePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     create_tasks: list[TaskCreate] = Field(
         default_factory=list, description="Tasks to add to the plan."
     )
@@ -213,7 +227,7 @@ class PlanActor(Akgent[PlanConfig, PlanManagerState]):
 
         **The slot holds a ``VectorStoreService``, not necessarily a proxy.** The
         four methods this actor calls — ``create_collection``, ``add``,
-        ``remove``, ``search`` — are exactly that protocol, and the store actor
+        ``remove``, ``search`` — are all in that protocol, and the store actor
         and every backend satisfy it with identical signatures, so which one is
         behind the slot changes nothing below this method. (The attribute keeps
         the name ``_vs_proxy``: renaming it to ``_store`` is ~200 mechanical
@@ -366,11 +380,36 @@ class PlanActor(Akgent[PlanConfig, PlanManagerState]):
                     task_update.description is not None
                     and task_update.description != task.description
                 )
-                if description_changed and self._vs_proxy is not None:
-                    self._vs_proxy.remove(PLAN_COLLECTION, [str(task.id)])
+                if description_changed:
+                    self._unindex([str(task.id)])
                     self._embed_task(updated_task)
                 return None
         return f"Update error - no task with ID {task_update.id} found."
+
+    def _unindex(self, ref_ids: list[str]) -> None:
+        """Drop *ref_ids* from the vector index, never letting a failure end the call.
+
+        The task list is authoritative and the index is a derived cache: a ref
+        left behind for a deleted task scores an id no task in the list carries,
+        so search never renders it, and a failed remove costs at most one stale
+        entry. The mutation that called this stands either way. No-op when there
+        is no vector store.
+
+        Args:
+            ref_ids: The ids of the tasks whose embeddings to drop.
+        """
+        if self._vs_proxy is None:
+            return
+        try:
+            self._vs_proxy.remove(PLAN_COLLECTION, ref_ids)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[%s] could not remove %d ref(s) from '%s': %s — the index keeps a stale entry",
+                self.config.name,
+                len(ref_ids),
+                PLAN_COLLECTION,
+                exc,
+            )
 
     ##
     ## Tools to expose to agents:
@@ -563,8 +602,7 @@ class PlanActor(Akgent[PlanConfig, PlanManagerState]):
             if not any(task.id == task_id for task in self.state.task_list):
                 errors.append(f"Delete error - no task with ID {task_id} found.")
             else:
-                if self._vs_proxy is not None:
-                    self._vs_proxy.remove(PLAN_COLLECTION, [str(task_id)])
+                self._unindex([str(task_id)])
                 self.state.task_list = [task for task in self.state.task_list if task.id != task_id]
 
         self.state.notify_state_change()

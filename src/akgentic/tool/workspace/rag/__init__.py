@@ -157,11 +157,7 @@ from akgentic.tool.core import ContextState, _resolve
 # ``/workspace_rag_search`` closure's annotations with ``get_type_hints`` against
 # this module's globals, and ``RestOfLine`` is what it reads there.
 from akgentic.tool.core.commands import RestOfLine
-from akgentic.tool.vector_store.protocol import (
-    PATH_PREFIX_REJECTED,
-    PATH_PREFIX_WILDCARDS,
-    VectorStoreParam,
-)
+from akgentic.tool.vector_store.protocol import VectorStoreParam, path_prefix_refusal
 from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, atomic_write, hold
 from akgentic.tool.workspace.rag.actor import _INDEXABLE_EXTENSIONS
 from akgentic.tool.workspace.rag.context import render_index_state
@@ -172,7 +168,7 @@ from akgentic.tool.workspace.rag.params import (
     WorkspaceRagList,
     WorkspaceRagSearch,
 )
-from akgentic.tool.workspace.rag.search import RagSearchResult, search_documents
+from akgentic.tool.workspace.rag.search import _UNAVAILABLE, RagSearchResult, search_documents
 from akgentic.tool.workspace.read.params import WorkspaceRead
 from akgentic.tool.workspace.readers import DocumentReader
 from akgentic.tool.workspace.workspace import meta_dir_for
@@ -187,32 +183,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_UNAVAILABLE = "Retrieval indexing is not available for this workspace."
-"""What all three callables answer when this card has no retrieval to offer.
+# ``_UNAVAILABLE`` — what all three callables answer when this card has no
+# retrieval to offer — is imported from ``rag/search.py``, which says it too when
+# both legs of a search failed: one definition on the search path, so the gate
+# and the search cannot drift apart on the words.
+#
+# Deliberately one sentence for every cause: an agent should not have to tell "no
+# vector store is wired" apart from "this card never bound a tree" or "the actor is
+# gone", because its next step is the same in all three. ``rag/actor.py`` returns
+# the identical sentence from ``index_paths``, which is the one callable still
+# behind a mailbox. ``workspace_rag_index`` answers it **bare**, as this string;
+# ``workspace_rag_search`` answers a ``RagSearchResult`` carrying it as ``note``.
 
-Deliberately one sentence for every cause: an agent should not have to tell "no
-vector store is wired" apart from "this card never bound a tree" or "the actor is
-gone", because its next step is the same in all three. ``rag/actor.py`` returns
-the identical sentence from ``index_paths``, which is the one callable still
-behind a mailbox.
-
-``workspace_rag_index`` answers it **bare**, as this string; ``workspace_rag_search``
-answers a :class:`~akgentic.tool.workspace.rag.search.RagSearchResult` and carries
-the same sentence as that result's ``note``.
-"""
-
-_REJECTED_PREFIX = PATH_PREFIX_REJECTED
-"""What a search answers for a ``path_prefix`` carrying ``*`` or ``?``.
-
-The characters and the sentence both live in ``vector_store/protocol.py``, beside
-the two backends that read a prefix differently, so this capability and the guard
-underneath it cannot drift apart. This layer **returns** the sentence rather than
-raising it: a wildcard is a mistake the agent can correct from the answer alone.
-
-**One copy, since story 57-1.** ``rag/actor.py`` aliased the same constant, as
-defence in depth for an ask with a public-shaped signature; no such ask exists any
-more, and a second copy would be a second sentence waiting to drift.
-"""
+# What a search answers for a refused ``path_prefix`` is
+# ``vector_store.protocol.path_prefix_refusal``'s sentence: the rules and their
+# sentences live there, beside the backends that read a prefix differently, so this
+# capability and the guard underneath it cannot drift apart. This layer **returns**
+# the sentence rather than raising it: a refused prefix is a mistake the agent can
+# correct from the answer alone.
 
 IN_ACTOR_BACKEND = "inmemory"
 """The backend that keeps its index inside the store actor's serialisable state."""
@@ -677,14 +665,13 @@ class RagFactories:
         accepted behaviour change.** ``_vs_proxy`` was also ``None`` when
         ``create_collection`` *raised*, and no card-side signal reports that: the
         only cheap source of one is an ask before every search. So a tree whose
-        collection failed to be created now answers from the keyword leg over the
-        records on disk — which exist regardless of the vector collection — or
-        that nothing matched, rather than that retrieval is unavailable. Neither
-        answer is wrong and the trade is deliberate: the alternative is a mailbox
-        round trip on every search, carrying one boolean. **That state also still
-        spends** one embed and one failing ``search`` per query, exactly as it did
-        before the move; what changed is that the result is used instead of being
-        discarded behind the actor's sentence.
+        collection failed to be created passes this gate and asks the store, and
+        the store answers it: both legs are the store's (ADR-063 §1), both raise on
+        a collection that was never created, and a search whose legs both failed
+        answers the unavailable sentence — the actor's answer, reached the long way
+        round. The trade is deliberate: the alternative is a mailbox round trip on
+        every search, carrying one boolean. **That state also still spends** one
+        embed, one failing ``search`` and one failing ``keyword_search`` per query.
 
         **A second state answers differently, and it is reachable.**
         :meth:`~akgentic.tool.workspace.card.WorkspaceTool._bind_vector_store`
@@ -869,13 +856,14 @@ class RagFactories:
         search reaches a mailbox.** The *vector* leg's inputs are the card's — the
         engine this card resolved in ``observer()``, the collection param it
         derived, the workspace path it resolved once — and so are the *keyword*
-        leg's: it reads the document records through the
+        leg's: it asks the same engine's ``keyword_search``, and each hit is located
+        in its record through the
         :class:`~akgentic.tool.workspace.documents.cache.DocumentCache` this card
         built, which is the same object the actor reads them through. The ask that
         used to carry the second half was justified as "their inputs are actor
         state", and that was false; what it cost was a search queueing behind
         ``request_exec``, ``exec_status`` and every index worker's report, for work
-        that is file reading (ADR-053 Decision 6).
+        that is no actor's (ADR-053 Decision 6).
 
         **Why the caller's thread and not a child actor.** A search is an *ask*:
         the calling agent is blocked on its answer for the whole call, so a child
@@ -983,19 +971,20 @@ class RagFactories:
         **The order of the three gates below is load-bearing and is pinned by a
         spec.** A ``None`` cache is "this card never bound a tree", which is the
         position the ``None`` proxy held before — ``_build_document_cache`` runs in
-        ``observer()``, so an unbound card has neither. The wildcard check comes
+        ``observer()``, so an unbound card has neither. The prefix check comes
         next, so a refused prefix costs nothing at all whatever the tree's state.
         The availability gate comes last of the three, and it now sits **ahead of
-        the vector leg** where the actor's sat behind it. That changes no answer,
-        and it saves the keyword leg's directory scan and parse on a degraded
-        tree — but it saves **no round trip**, and a claim that it did stood here
-        until review measured it: the gate's two terms are exactly what
+        the vector leg** where the actor's sat behind it. That changes no answer —
+        a bind that derived no param builds no store, and with no store neither leg
+        can be asked, so the search would say the same sentence — and it saves
+        **no round trip**, and a claim that it did
+        stood here until review measured it: the gate's two terms are exactly what
         :func:`~akgentic.tool.workspace.rag.search._vector_hits` already
         short-circuits on, for free. The spend that docstring recorded as
         unclosable belongs to the *other* degraded state — ``create_collection``
         raised — which this gate does not cover and which still pays it; see
         :meth:`_retrieval_bound`. Swapping the middle two gates would silently
-        flip what a degraded tree answers to a wildcard prefix.
+        flip what a degraded tree answers to a refused prefix.
 
         The values are read **at ``get_tools()`` or ``get_commands()`` time**, which
         is after ``observer()`` has run, so the cache, the engine, the collection
@@ -1021,8 +1010,9 @@ class RagFactories:
                 return RagSearchResult(note=_UNAVAILABLE)
             # Ahead of the embed and the search, so a refused prefix costs
             # nothing at all — no round trip and no embedding credit.
-            if any(character in path_prefix for character in PATH_PREFIX_WILDCARDS):
-                return RagSearchResult(note=_REJECTED_PREFIX)
+            refusal = path_prefix_refusal(path_prefix)
+            if refusal is not None:
+                return RagSearchResult(note=refusal)
             if not available:
                 return RagSearchResult(note=_UNAVAILABLE)
             try:
@@ -1138,10 +1128,11 @@ class RagFactories:
         **No mailbox, and no tree walk.** This runs on every turn of every agent
         carrying the card, and it used to be an ask — so a display queued behind
         exec dispatch and every index worker's report. It is one directory scan of
-        ``<meta>/rag/`` and one parse per record now, bounded by
-        ``max_documents``, on the calling agent's own thread; no file **inside**
-        the tree is opened and no ``stat`` per candidate is spent, which is the
-        property that keeps the filesystem off the hot path.
+        ``<meta>/rag/`` and one ``stat`` per record now, plus a parse only for a
+        record that changed since this process last read it, on the calling
+        agent's own thread; no file **inside** the tree is opened and no ``stat``
+        per candidate is spent, which is the property that keeps the filesystem
+        off the hot path.
 
         Args:
             params: The render cap, captured here at ``get_context_states`` time.

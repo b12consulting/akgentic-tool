@@ -364,6 +364,12 @@ class PlanningTool(ToolCard):
             - description: max 300 characters — keep it concise.
             - output: max 150 characters — will be truncated automatically if exceeded.
             """
+            if not (update.create_tasks or update.update_tasks or update.delete_tasks):
+                raise RetriableError(
+                    "update_planning received no operation, so nothing was changed. Pass at "
+                    "least one of create_tasks, update_tasks, delete_tasks. This tool only "
+                    "edits the plan: a reply to a teammate goes in your final answer, not here."
+                )
             observer = observer_or_none()
             if observer is None:
                 raise RetriableError("Plan is unavailable; the agent is shutting down.")
