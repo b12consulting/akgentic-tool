@@ -259,7 +259,7 @@ class TestWorkspaceWriteLineEndingPreservation:
         """
         tool, fs = make_wired_tool(tmp_path)
         # Write a file with non-UTF-8 bytes (Windows-1252 / Latin-1 encoded)
-        fs.write("binary.txt", b"\xff\xfe binary garbage \x80\x81")
+        (fs.root / "binary.txt").write_bytes(b"\xff\xfe binary garbage \x80\x81")
         write_fn = next(t for t in tool.get_tools() if t.__name__ == "workspace_write")
         with pytest.raises(RetriableError, match="read it before overwriting"):
             write_fn("binary.txt", "replacement\n")
@@ -269,7 +269,7 @@ class TestWorkspaceWriteLineEndingPreservation:
         """The refusal names the accepted extensions, so the agent can pick one."""
         tool, fs = make_wired_tool(tmp_path)
         write_fn = next(t for t in tool.get_tools() if t.__name__ == "workspace_write")
-        with pytest.raises(RetriableError, match=r"'\.exe' files are not accepted.*\.md"):
+        with pytest.raises(RetriableError, match=r"'payload\.exe' is not accepted.*\.md"):
             write_fn("payload.exe", "MZ\n")
         assert not fs.exists("payload.exe")
 

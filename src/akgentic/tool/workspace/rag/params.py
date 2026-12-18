@@ -26,12 +26,7 @@ from __future__ import annotations
 from pydantic import model_validator
 
 from akgentic.tool.core import COMMAND, LLM_CONTEXT, TOOL_CALL, BaseToolParam, Channels
-
-RAGIGNORE_FILE = ".ragignore"
-"""The tree's exclusion list for indexing, at the workspace root (ADR-056).
-
-Dot-prefixed, so the walk never indexes it and the dot-prefix skip covers it
-without a rule of its own."""
+from akgentic.tool.workspace.models import RAGIGNORE_FILE as RAGIGNORE_FILE
 
 DEFAULT_RAGIGNORE: tuple[str, ...] = (
     "out/",

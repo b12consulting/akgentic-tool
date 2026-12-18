@@ -11,9 +11,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from akgentic.tool.workspace.workspace import (
+from akgentic.tool.workspace.readers import TEXT_EXTENSIONS, DocumentReader
+from akgentic.tool.workspace.validation import (
     EXTENSIONS_ENV,
-    ExtensionNotAllowedError,
+    SIGNATURES,
+    VALIDATORS_ENV,
+    WRITABLE_EXTENSIONS,
+    WRITE_VALIDATOR_CLASSES,
+    WriteRefusedError,
+)
+from akgentic.tool.workspace.workspace import (
     FileEntry,
     Filesystem,
     Workspace,
@@ -672,24 +679,88 @@ class TestGetWorkspace:
             )
 
 
-class TestExtensionAllowlist:
-    def test_a_refused_extension_writes_nothing(self, tmp_path: Path) -> None:
-        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
-        with pytest.raises(ExtensionNotAllowedError, match="'.exe' files are not accepted"):
-            fs.write("tool.exe", b"MZ")
-        assert list((tmp_path / "team-1").iterdir()) == []
+class TestWriteValidation:
+    @pytest.fixture
+    def fs(self, tmp_path: Path) -> Filesystem:
+        return Filesystem(base_path=str(tmp_path), workspace_name="team-1")
 
-    def test_a_name_without_extension_is_accepted(self, tmp_path: Path) -> None:
-        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
-        fs.write(".ragignore", b"*.log\n")
-        assert fs.read(".ragignore") == b"*.log\n"
+    @pytest.mark.parametrize(
+        ("name", "data"),
+        [
+            ("tool.exe", b"MZ"),
+            (".exe", b"MZ"),
+            ("payload", b"MZ"),
+            ("Makefile", b"all:\n"),
+            ("notes.exe.", b"x"),
+            ("archive.tar.gz", b"\x1f\x8b"),
+            ("tool.pdf", b"MZ\x90\x00"),
+            ("tool.txt", b"MZ\x90\x00\xff"),
+            (".gitignore", b"\xff\xfe"),
+        ],
+    )
+    def test_a_refused_write_leaves_nothing(self, fs: Filesystem, name: str, data: bytes) -> None:
+        with pytest.raises(WriteRefusedError, match="not accepted"):
+            fs.write(name, data)
+        assert list(fs.root.iterdir()) == []
 
-    def test_the_environment_replaces_the_default(
+    @pytest.mark.parametrize(
+        ("name", "data"),
+        [
+            (".ragignore", b"*.log\n"),
+            (".gitignore", b"*.tmp\n"),
+            ("run.sh", b"#!/bin/sh\necho hi\n"),
+            ("sub/Report.PDF", b"%PDF-1.7\n"),
+            ("empty.md", b""),
+        ],
+    )
+    def test_an_accepted_write_lands(self, fs: Filesystem, name: str, data: bytes) -> None:
+        fs.write(name, data)
+        assert fs.read(name) == data
+
+    def test_a_refused_entry_refuses_the_whole_batch(self, fs: Filesystem) -> None:
+        with pytest.raises(WriteRefusedError):
+            fs.write_many(
+                [WriteEntry(path="a.md", data=b"a"), WriteEntry(path="b.exe", data=b"MZ")]
+            )
+        assert list(fs.root.iterdir()) == []
+
+    def test_every_format_a_reader_reads_is_writable(self) -> None:
+        assert TEXT_EXTENSIONS | DocumentReader.extensions <= WRITABLE_EXTENSIONS
+        assert set(SIGNATURES) == DocumentReader.extensions
+
+    def test_the_environment_replaces_the_allowlist(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv(EXTENSIONS_ENV, "exe, .CSV")
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
-        fs.write("tool.EXE", b"MZ")
+        fs.write("tool.EXE", b"MZ\x90\x00\xff")
         fs.write("data.csv", b"a,b")
-        with pytest.raises(ExtensionNotAllowedError):
+        with pytest.raises(WriteRefusedError):
             fs.write("notes.md", b"x")
+
+    def test_a_named_validator_runs_after_the_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[str] = []
+
+        class Scanner:
+            def check(self, path: str, data: bytes) -> None:
+                seen.append(path)
+                if b"EICAR" in data:
+                    raise WriteRefusedError(f"'{path}' was refused by the scan")
+
+        monkeypatch.setitem(WRITE_VALIDATOR_CLASSES, "scanner", Scanner)
+        monkeypatch.setenv(VALIDATORS_ENV, "scanner")
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        with pytest.raises(WriteRefusedError, match="refused by the scan"):
+            fs.write("eicar.txt", b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE")
+        with pytest.raises(WriteRefusedError, match="must end with"):
+            fs.write("tool.exe", b"EICAR")
+        assert seen == ["eicar.txt"]
+
+    def test_an_unregistered_validator_fails_the_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(VALIDATORS_ENV, "antivirus")
+        with pytest.raises(KeyError, match="antivirus"):
+            Filesystem(base_path=str(tmp_path), workspace_name="team-1")
