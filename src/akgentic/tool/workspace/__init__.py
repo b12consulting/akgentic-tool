@@ -158,6 +158,12 @@ from akgentic.tool.workspace.readers import (
     FileTypeReader,
     MediaContent,
 )
+from akgentic.tool.workspace.validation import (
+    WRITABLE_EXTENSIONS,
+    WRITE_VALIDATOR_CLASSES,
+    WriteRefusedError,
+    WriteValidator,
+)
 from akgentic.tool.workspace.workspace import (
     ANONYMOUS,
     ID_KIND,
@@ -307,6 +313,10 @@ __all__ = [
     "Filesystem",
     "Workspace",
     "WriteEntry",
+    "WRITABLE_EXTENSIONS",
+    "WRITE_VALIDATOR_CLASSES",
+    "WriteRefusedError",
+    "WriteValidator",
     "get_workspace",
     "leaf_segment",
     "meta_dir_for",

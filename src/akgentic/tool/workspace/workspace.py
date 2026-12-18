@@ -36,6 +36,7 @@ from akgentic.tool.workspace.models import (
     META_DIR_SUFFIX,
     STAGING_SWEEP_GRACE_S,
 )
+from akgentic.tool.workspace.validation import resolve_write_validators
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +221,7 @@ class Filesystem:
     def __init__(self, base_path: str, workspace_name: str) -> None:
         self._root = (Path(base_path) / workspace_name).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
+        self._validators = resolve_write_validators()
 
     @property
     def root(self) -> Path:
@@ -405,8 +407,11 @@ class Filesystem:
 
         Raises:
             PermissionError: if *path* escapes the workspace root.
+            WriteRefusedError: if a validator refuses the write.
         """
         resolved = self.resolve_path(path)
+        for validator in self._validators:
+            validator.check(path, data)
         resolved.parent.mkdir(parents=True, exist_ok=True)
         # The ".tmp" suffix is part of the shape three other things match on, and
         # the shape is what makes a staging file recognisable as one: the startup

@@ -14,7 +14,7 @@ from akgentic.tool import WorkspaceTool
 | Actor | `#Workspace-<scope>/<kind>/<leaf>` — the **resolved three-segment path**, slashes included, so two principals' `notes` are two actors over two trees. **Created only when the card enables a capability that dispatches** — `workspace_exec`, or one of the three `workspace_rag_*` fields; a read-only or read/write card creates none at all. Where one does exist it is an ordinary **team child**: made by its card through `getChildrenOrCreate`, in exactly one team's roster, stopped by that team's teardown. It owns **dispatch and no shared state** — with `workspace_exec` on, the tree's sandbox backend and the single worker thread that runs commands on it, plus the retrieval indexing pipeline. Two teams over one tree get two actors, and the tree orders them — see *Lifetime* below |
 | Channels used | `TOOL_CALL` (11 callables, 13 with `workspace_exec`), `COMMAND` (`expand_media_refs`) |
 | Optional extras | `[docs]` for binary reads, `[vision]` for image resizing |
-| Environment | `AKGENTIC_WORKSPACES_ROOT` (default `./workspaces`) · `AKGENTIC_WORKSPACE_SHARED_KINDS` (default unset, which permits **no** shared tree — see *Sharing a tree across principals*) · `AKGENTIC_LOCK_BACKEND` (default `file`) · `AKGENTIC_DOCUMENT_STORE` (default `yaml`). The last three are read on every bind, and a value they cannot use fails that bind |
+| Environment | `AKGENTIC_WORKSPACES_ROOT` (default `./workspaces`) · `AKGENTIC_WORKSPACE_SHARED_KINDS` (default unset, which permits **no** shared tree — see *Sharing a tree across principals*) · `AKGENTIC_LOCK_BACKEND` (default `file`) · `AKGENTIC_DOCUMENT_STORE` (default `yaml`) · `AKGENTIC_WORKSPACE_EXTENSIONS` and `AKGENTIC_WORKSPACE_VALIDATORS` (default unset — see *What a write must pass*). The `SHARED_KINDS`, `LOCK_BACKEND` and `DOCUMENT_STORE` variables are read on every bind, and a value they cannot use fails that bind |
 | External tools | `git` (optional — the journal, see below) |
 
 ---
@@ -1218,6 +1218,48 @@ component-level (`Path.is_relative_to`), so a sibling workspace whose name share
 `team-1` vs `team-11` — cannot be reached. Symlinks are resolved before the check, so a symlink
 pointing out of the tree does not escape either. The journal directory is outside the root by that
 same rule, which is precisely why it is there.
+
+#### What a write must pass
+
+Every write — `workspace_write`, edits, patches, seeded resources and the server's upload route —
+goes through `Filesystem._stage`, which shows the path and the bytes to a chain of **validators**
+before anything is staged. A refusal is a `WriteRefusedError`, a `PermissionError` whose message
+tells the writer what is accepted.
+
+The chain always starts with `NameAndContentValidator`:
+
+| Check | Rule | Example refused |
+|---|---|---|
+| Extension | Must be on the allowlist. Default: `.txt .md .rst .log .py .js .ts .sh .sql .css .html .xml .json .jsonl .yaml .yml .toml .cfg .ini .csv .tsv`, the document formats `.pdf .docx .xlsx .xls .pptx .msg .epub` and the images `.jpg .jpeg .png .gif .bmp .webp` | `tool.exe`, `archive.zip` |
+| No extension | Refused, except the two files the workspace writes itself, `.gitignore` and `.ragignore` | `Makefile`, `LICENSE`, `payload`, `.exe` |
+| Binary content | A document or image must start with its format's signature | an executable renamed `tool.pdf` |
+| Text content | A text format must be UTF-8 | an executable renamed `tool.txt`, a Windows-1252 `.csv` |
+
+`AKGENTIC_WORKSPACE_EXTENSIONS` (comma-separated, e.g. `.md,.csv,.parquet`) **replaces** the
+allowlist. This is the deployment's decision about what may be stored: set it to narrow the default
+(the default accepts scripts such as `.sh` and `.py`, which `workspace_exec` teams need) or to add a
+format. An extension only this variable adds is checked by name alone.
+
+**This is a naming and format check, not a malware scan.** A harmful script is valid UTF-8 text, a
+zip renamed `.docx` passes (the office formats are zip files), and `workspace_exec` writes through
+the mount rather than `Filesystem`. A deployment that must scan content appends its own validator:
+
+```python
+from akgentic.tool.workspace import WRITE_VALIDATOR_CLASSES, WriteRefusedError
+
+class Antivirus:
+    def check(self, path: str, data: bytes) -> None:
+        if scanner.is_infected(data):
+            raise WriteRefusedError(f"'{path}' was refused by the malware scan")
+
+WRITE_VALIDATOR_CLASSES["antivirus"] = Antivirus   # in every process that opens a workspace
+```
+
+and names it in `AKGENTIC_WORKSPACE_VALIDATORS=antivirus` (comma-separated, run in order after the
+default, which cannot be removed). A name with no registered class fails when the workspace is
+opened — the bind on a worker, the request on the server — never by skipping the check. A validator
+is built each time a workspace is opened, so its constructor must be cheap and connect lazily; it
+runs synchronously on every write, edits included.
 
 Writes are **atomic**: bytes are staged in a `.spec.md.<32 hex>.tmp` file in the target's own
 directory and published with `os.replace`, so a concurrent reader resolves the path to either the
