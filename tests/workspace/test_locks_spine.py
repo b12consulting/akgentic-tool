@@ -433,12 +433,7 @@ class TestTheSpineAtomicWriteLeavesNoPartialFile:
         assert list(tmp_path.glob("*.tmp")) == []
 
     def test_bytes_and_text_land_identically(self, tmp_path: Path) -> None:
-        """Both callers hand over text; the vector store's copy writes bytes.
-
-        The spine takes either, and the two must not diverge — that equivalence is
-        what would let the third copy fold in later if an ADR ever decides it
-        should.
-        """
+        """The workspace callers hand over text and the vector store bytes."""
         as_text = tmp_path / "text.yaml"
         as_bytes = tmp_path / "bytes.yaml"
 
@@ -446,6 +441,27 @@ class TestTheSpineAtomicWriteLeavesNoPartialFile:
         locks.atomic_write(as_bytes, b"policy: strict\n")
 
         assert as_text.read_bytes() == as_bytes.read_bytes()
+
+    def test_the_bytes_are_synced_before_the_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, Path.replace
+
+        def _fsync(handle: int) -> None:
+            events.append("fsync")
+            real_fsync(handle)
+
+        def _replace(self: Path, target: Path) -> Path:
+            events.append("replace")
+            return real_replace(self, target)
+
+        monkeypatch.setattr(os, "fsync", _fsync)
+        monkeypatch.setattr(Path, "replace", _replace)
+
+        locks.atomic_write(tmp_path / "record.yaml", "next\n")
+
+        assert events == ["fsync", "replace"]
 
 
 class TestTheSpineTakesLocksInSortedOrder:

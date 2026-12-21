@@ -306,7 +306,7 @@ class TestAWriteIsAtomicAndLockGuarded:
         def _boom(target: Path, payload: bytes) -> None:
             raise OSError("no space left on device")
 
-        monkeypatch.setattr(module, "_atomic_write", _boom)
+        monkeypatch.setattr(module, "atomic_write", _boom)
         with pytest.raises(OSError, match="no space"):
             written.add(SHARED, [entry("c2", [0.0, 1.0])])
         monkeypatch.undo()
@@ -333,7 +333,7 @@ class TestAWriteIsAtomicAndLockGuarded:
         def _boom(source: Any, destination: Any) -> None:
             raise KeyboardInterrupt
 
-        monkeypatch.setattr("akgentic.tool.vector_store.backends.local.os.replace", _boom)
+        monkeypatch.setattr(Path, "replace", _boom)
         with pytest.raises(KeyboardInterrupt):
             written.add(SHARED, [entry("c2")])
         monkeypatch.undo()

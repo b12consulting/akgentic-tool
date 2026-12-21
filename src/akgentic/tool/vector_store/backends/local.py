@@ -46,18 +46,19 @@ from __future__ import annotations
 import io
 import json
 import logging
-import os
-import tempfile
 import threading
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
-from akgentic.tool.vector_store.backends.inmemory import _entry_matches, _keyword_hits
+from akgentic.tool.core.locks import LOCKS_DIR_NAME, atomic_write, hold
+from akgentic.tool.vector_store.backends.inmemory import (
+    _entry_matches,
+    _keyword_hits,
+    _similarity_hits,
+)
 from akgentic.tool.vector_store.protocol import (
     CollectionStatus,
-    SearchHit,
     SearchResult,
     VectorQuery,
     VectorStoreParam,
@@ -340,16 +341,7 @@ class LocalBackend:
         with self._lock, self._hold(collection):
             self._refresh_locked(collection)
             index = self._get_index(collection)
-            scoped = scope is not None or path_prefix is not None
-            refined = query is not None and (
-                bool(query.filters) or query.score_threshold is not None
-            )
-            if not scoped and not refined:
-                hits = _map_search_hits(index, index.search_cosine(query_vector, top_k))
-            else:
-                hits = _filtered_search(
-                    index, query_vector, top_k, query, scope=scope, path_prefix=path_prefix
-                )
+            hits = _similarity_hits(index, query_vector, top_k, query, scope, path_prefix)
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
     def keyword_search(
@@ -538,7 +530,7 @@ class LocalBackend:
             METADATA_KEY: np.frombuffer(metadata, dtype=np.uint8),
         }
         np.savez(buffer, allow_pickle=False, **members)
-        _atomic_write(directory / INDEX_FILE, buffer.getvalue())
+        atomic_write(directory / INDEX_FILE, buffer.getvalue())
         self._stamps[collection] = self._stamp(collection)
 
     def _get_index(self, collection: str) -> VectorIndex:
@@ -571,101 +563,6 @@ def _metadata_of(entry: VectorEntry) -> dict[str, Any]:
     data = entry.model_dump(mode="json")
     data.pop("vector", None)
     return data
-
-
-def _atomic_write(target: Path, payload: bytes) -> None:
-    """Write *payload* to a temp file beside *target*, then replace it in one step.
-
-    The same shape :func:`akgentic.tool.core.locks.atomic_write` has, plus an
-    ``fsync``: what this replaces is a vector index whose loss is not recoverable
-    from anything else on disk.
-
-    The temp file is created **in the destination directory** so the replace is a
-    same-filesystem rename, which is what makes it atomic; any ``BaseException``
-    unlinks it before re-raising, so an interrupted write leaves the previous file
-    intact and no debris behind.
-    """
-    fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
-def _map_search_hits(index: VectorIndex, results: list[tuple[str, float]]) -> list[SearchHit]:
-    """Convert raw ``(ref_id, score)`` tuples to ``SearchHit`` models."""
-    entries_by_id: dict[str, VectorEntry] = {entry.ref_id: entry for entry in index._entries}
-    hits: list[SearchHit] = []
-    for ref_id, score in results:
-        entry = entries_by_id.get(ref_id)
-        if entry is None:
-            logger.warning("Search returned ref_id '%s' not found in entries", ref_id)
-            continue
-        hits.append(
-            SearchHit(
-                ref_type=entry.ref_type,
-                ref_id=entry.ref_id,
-                text=entry.text,
-                score=score,
-                scope=entry.scope,
-                path=entry.path,
-                ordinal=entry.ordinal,
-            )
-        )
-    return hits
-
-
-def _filtered_search(
-    index: VectorIndex,
-    query_vector: list[float],
-    top_k: int,
-    query: VectorQuery | None = None,
-    *,
-    scope: str | None = None,
-    path_prefix: str | None = None,
-) -> list[SearchHit]:
-    """Apply predicates / ``filters`` / ``score_threshold``, then cut to ``top_k``.
-
-    Over-fetches the whole index so that constraints never starve the result the
-    way filtering a pre-cut top-k would — ``InMemoryBackend._filtered_search``'s
-    reasoning, over the same index type.
-    """
-    candidates = index.search_cosine(query_vector, len(index) or top_k)
-    entries_by_id: dict[str, VectorEntry] = {entry.ref_id: entry for entry in index._entries}
-    threshold = query.score_threshold if query is not None else None
-    filters = query.filters if query is not None else None
-    kept: list[tuple[str, float]] = []
-    for ref_id, score in candidates:
-        if threshold is not None and score < threshold:
-            continue
-        entry = entries_by_id.get(ref_id)
-        if entry is None:
-            continue
-        if not _entry_matches(entry, scope, path_prefix):
-            continue
-        if filters and not _matches(entry, filters):
-            continue
-        kept.append((ref_id, score))
-        if len(kept) >= top_k:
-            break
-    return _map_search_hits(index, kept)
-
-
-def _matches(entry: VectorEntry, filters: dict[str, Any]) -> bool:
-    """Return whether *entry* satisfies every exact-match *filter*."""
-    for key, expected in filters.items():
-        actual = getattr(entry, key, None)
-        if isinstance(expected, (list, tuple, set)):
-            if actual not in expected:
-                return False
-        elif actual != expected:
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------

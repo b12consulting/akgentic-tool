@@ -113,6 +113,121 @@ def _keyword_hits(
     return hits
 
 
+def _map_search_hits(index: VectorIndex, results: list[tuple[str, float]]) -> list[SearchHit]:
+    """Convert raw ``(ref_id, score)`` tuples to ``SearchHit`` models.
+
+    Builds a lookup from ``VectorIndex._entries`` for O(1) metadata
+    resolution.
+
+    Args:
+        index: The VectorIndex that produced the results.
+        results: Raw search output from ``search_cosine``.
+
+    Returns:
+        List of ``SearchHit`` models with full metadata.
+    """
+    entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
+    hits: list[SearchHit] = []
+    for ref_id, score in results:
+        entry = entries_by_id.get(ref_id)
+        if entry is None:
+            logger.warning("Search returned ref_id '%s' not found in entries", ref_id)
+            continue
+        hits.append(_hit_of(entry, score))
+    return hits
+
+
+def _matches(entry: VectorEntry, filters: dict[str, Any]) -> bool:
+    """Return whether *entry* satisfies every exact-match *filter*.
+
+    A filter value may be a scalar (equality) or a list/tuple/set
+    (match-any). Keys that name no field on ``VectorEntry`` never match.
+
+    Args:
+        entry: The candidate entry.
+        filters: Field-name to expected-value(s) mapping.
+
+    Returns:
+        ``True`` when every filter is satisfied.
+    """
+    for key, expected in filters.items():
+        actual = getattr(entry, key, None)
+        if isinstance(expected, (list, tuple, set)):
+            if actual not in expected:
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def _filtered_search(
+    index: VectorIndex,
+    query_vector: list[float],
+    top_k: int,
+    query: VectorQuery | None = None,
+    *,
+    scope: str | None = None,
+    path_prefix: str | None = None,
+) -> list[SearchHit]:
+    """Apply predicates / ``filters`` / ``score_threshold``, then cut to ``top_k``.
+
+    Over-fetches the whole index (cheap at in-memory scale) so that
+    constraints never starve the result the way filtering a pre-cut top-k
+    would. The ``scope`` / ``path_prefix`` predicates and the ``query``
+    refinements are ANDed together.
+
+    Args:
+        index: The VectorIndex to search.
+        query_vector: Query embedding vector.
+        top_k: Maximum number of results to return after filtering.
+        query: Optional refinement carrying filters and/or a score threshold.
+        scope: Restrict to entries carrying this ``scope``.
+        path_prefix: Restrict to entries whose ``path`` starts with this.
+
+    Returns:
+        Up to ``top_k`` matching ``SearchHit`` models, best score first.
+    """
+    candidates = index.search_cosine(query_vector, len(index) or top_k)
+    entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
+    threshold = query.score_threshold if query is not None else None
+    filters = query.filters if query is not None else None
+    kept: list[tuple[str, float]] = []
+    for ref_id, score in candidates:
+        if threshold is not None and score < threshold:
+            continue
+        entry = entries_by_id.get(ref_id)
+        if entry is None:
+            continue
+        if not _entry_matches(entry, scope, path_prefix):
+            continue
+        if filters and not _matches(entry, filters):
+            continue
+        kept.append((ref_id, score))
+        if len(kept) >= top_k:
+            break
+    return _map_search_hits(index, kept)
+
+
+def _similarity_hits(
+    index: VectorIndex,
+    query_vector: list[float],
+    top_k: int,
+    query: VectorQuery | None,
+    scope: str | None,
+    path_prefix: str | None,
+) -> list[SearchHit]:
+    """The *top_k* entries of *index* nearest *query_vector*, best score first.
+
+    The rule both index-over-numpy backends answer ``search`` with. The whole
+    index is filtered only when a predicate or a refinement asks for it.
+    """
+    scoped = scope is not None or path_prefix is not None
+    refined = query is not None and (bool(query.filters) or query.score_threshold is not None)
+    if not scoped and not refined:
+        return _map_search_hits(index, index.search_cosine(query_vector, top_k))
+    return _filtered_search(index, query_vector, top_k, query, scope=scope, path_prefix=path_prefix)
+
+
 class InMemoryBackend:
     """In-memory vector store managing one ``VectorIndex`` per collection.
 
@@ -247,15 +362,7 @@ class InMemoryBackend:
         check_shared_scope(collection, scope)
         check_scope(scope)
         index = self._get_index(collection)
-        scoped = scope is not None or path_prefix is not None
-        refined = query is not None and (bool(query.filters) or query.score_threshold is not None)
-        if not scoped and not refined:
-            results = index.search_cosine(query_vector, top_k)
-            hits = self._map_search_hits(index, results)
-        else:
-            hits = self._filtered_search(
-                index, query_vector, top_k, query, scope=scope, path_prefix=path_prefix
-            )
+        hits = _similarity_hits(index, query_vector, top_k, query, scope, path_prefix)
         return SearchResult(hits=hits, status=CollectionStatus.READY)
 
     def keyword_search(
@@ -360,103 +467,6 @@ class InMemoryBackend:
         except KeyError:
             msg = f"Collection '{collection}' does not exist"
             raise ValueError(msg) from None
-
-    def _filtered_search(
-        self,
-        index: VectorIndex,
-        query_vector: list[float],
-        top_k: int,
-        query: VectorQuery | None = None,
-        *,
-        scope: str | None = None,
-        path_prefix: str | None = None,
-    ) -> list[SearchHit]:
-        """Apply predicates / ``filters`` / ``score_threshold``, then cut to ``top_k``.
-
-        Over-fetches the whole index (cheap at in-memory scale) so that
-        constraints never starve the result the way filtering a pre-cut top-k
-        would. The ``scope`` / ``path_prefix`` predicates and the ``query``
-        refinements are ANDed together.
-
-        Args:
-            index: The VectorIndex to search.
-            query_vector: Query embedding vector.
-            top_k: Maximum number of results to return after filtering.
-            query: Optional refinement carrying filters and/or a score threshold.
-            scope: Restrict to entries carrying this ``scope``.
-            path_prefix: Restrict to entries whose ``path`` starts with this.
-
-        Returns:
-            Up to ``top_k`` matching ``SearchHit`` models, best score first.
-        """
-        candidates = index.search_cosine(query_vector, len(index) or top_k)
-        entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
-        threshold = query.score_threshold if query is not None else None
-        filters = query.filters if query is not None else None
-        kept: list[tuple[str, float]] = []
-        for ref_id, score in candidates:
-            if threshold is not None and score < threshold:
-                continue
-            entry = entries_by_id.get(ref_id)
-            if entry is None:
-                continue
-            if not _entry_matches(entry, scope, path_prefix):
-                continue
-            if filters and not self._matches(entry, filters):
-                continue
-            kept.append((ref_id, score))
-            if len(kept) >= top_k:
-                break
-        return self._map_search_hits(index, kept)
-
-    @staticmethod
-    def _matches(entry: VectorEntry, filters: dict[str, Any]) -> bool:
-        """Return whether *entry* satisfies every exact-match *filter*.
-
-        A filter value may be a scalar (equality) or a list/tuple/set
-        (match-any). Keys that name no field on ``VectorEntry`` never match.
-
-        Args:
-            entry: The candidate entry.
-            filters: Field-name to expected-value(s) mapping.
-
-        Returns:
-            ``True`` when every filter is satisfied.
-        """
-        for key, expected in filters.items():
-            actual = getattr(entry, key, None)
-            if isinstance(expected, (list, tuple, set)):
-                if actual not in expected:
-                    return False
-            elif actual != expected:
-                return False
-        return True
-
-    @staticmethod
-    def _map_search_hits(
-        index: VectorIndex, results: list[tuple[str, float]]
-    ) -> list[SearchHit]:
-        """Convert raw ``(ref_id, score)`` tuples to ``SearchHit`` models.
-
-        Builds a lookup from ``VectorIndex._entries`` for O(1) metadata
-        resolution.
-
-        Args:
-            index: The VectorIndex that produced the results.
-            results: Raw search output from ``search_cosine``.
-
-        Returns:
-            List of ``SearchHit`` models with full metadata.
-        """
-        entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
-        hits: list[SearchHit] = []
-        for ref_id, score in results:
-            entry = entries_by_id.get(ref_id)
-            if entry is None:
-                logger.warning("Search returned ref_id '%s' not found in entries", ref_id)
-                continue
-            hits.append(_hit_of(entry, score))
-        return hits
 
 
 # ---------------------------------------------------------------------------

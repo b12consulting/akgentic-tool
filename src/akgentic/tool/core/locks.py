@@ -154,10 +154,11 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
     The temp file is created **in the destination directory** so the replace is a
     same-filesystem rename, which is what makes it atomic: a reader concurrent
     with the replacement sees either the whole previous file or the whole new
-    one, never a prefix of either. Any ``BaseException`` — a full disk, a
-    ``KeyboardInterrupt`` between the two — unlinks the temp file before
-    re-raising, so a failed write leaves the previous file intact and no debris
-    behind.
+    one, never a prefix of either. The bytes reach the disk before the rename, so
+    a power loss cannot leave an empty file in place of the old one. Any
+    ``BaseException`` — a full disk, a ``KeyboardInterrupt`` between the two —
+    unlinks the temp file before re-raising, so a failed write leaves the previous
+    file intact and no debris behind.
 
     **This does not create *target*'s parent**, because its callers disagree
     about that and were right to: one mkdirs at its own call site well before it
@@ -176,6 +177,8 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         Path(tmp).replace(target)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
