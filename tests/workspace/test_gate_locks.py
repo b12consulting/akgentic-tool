@@ -29,7 +29,6 @@ in this module changed with the move.
 
 from __future__ import annotations
 
-import fcntl
 import os
 import textwrap
 import time
@@ -53,6 +52,7 @@ from akgentic.tool.workspace.models import Identity
 from akgentic.tool.workspace.tool import WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for
 from akgentic.tool.workspace.write.gate import lock_file_for
+from tests import file_lock
 from tests.workspace.conftest import (
     CHILD_TIMEOUT_S,
     WORKSPACE_NAME,
@@ -67,6 +67,9 @@ from tests.workspace.conftest import (
     start_child,
     write_script,
 )
+
+_PROBE = Path(file_lock.__file__)
+"""Run as a script, it says whether another process can take a lock file right now."""
 
 # ---------------------------------------------------------------------------
 # AC 7 — the check→write window is closed by a real cross-process flock
@@ -104,23 +107,16 @@ class TestThePathLockIsCrossProcess:
 
         lock_path = lock_file_for(meta_dir_for(WORKSPACE_PATH), "held.md")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        held = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX)
+        with file_lock.raw_lock(lock_path):
             child = start_child(script, workspaces_root)
-            try:
-                assert child.stdout is not None
-                assert child.stdout.readline().strip() == "started"
-                deadline = time.monotonic() + 0.5
-                while time.monotonic() < deadline:
-                    assert not target.exists(), (
-                        "the other process published while the path lock was held"
-                    )
-                    time.sleep(0.02)
-            finally:
-                fcntl.flock(held, fcntl.LOCK_UN)
-        finally:
-            os.close(held)
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "started"
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                assert not target.exists(), (
+                    "the other process published while the path lock was held"
+                )
+                time.sleep(0.02)
 
         assert child.wait(timeout=CHILD_TIMEOUT_S) == 0
         assert target.read_text(encoding="utf-8") == "from the other process\n"
@@ -186,9 +182,8 @@ class TestThePathLockIsCrossProcess:
         assert other != lock_path
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
 class TestALockThatCannotBeTakenDegradesRatherThanRaising:
-    """A ``<meta>`` that has gone read-only costs the *ordering*, never the write.
+    """A lock file that cannot be opened costs the *ordering*, never the write.
 
     The same choice :meth:`CardGate._busy_refusal` makes for a metadata directory
     it cannot read, and the one the journal's own hold makes: failing closed here
@@ -196,12 +191,12 @@ class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     rest on the lock — it rests on the live hash, which is read from disk either
     way. Unserialised is what the gate had before the lock existed at all.
 
-    Driven through a real ``chmod``, not a patched method: the failure this
-    degrades from is the operating system's, so the spec makes the operating
-    system produce it.
+    Driven through a directory at the lock file's own path, not a patched method:
+    the failure this degrades from is the operating system's, so the spec makes
+    the operating system produce it.
     """
 
-    def test_a_write_still_lands_when_the_locks_directory_is_unwritable(
+    def test_a_write_still_lands_when_its_lock_file_cannot_be_opened(
         self,
         orchestrator_proxy: FakeOrchestratorProxy,
         workspace_tree: Path,
@@ -209,24 +204,16 @@ class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     ) -> None:
         card = WorkspaceTool(workspace_id=WORKSPACE_NAME)
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
-        # The first write creates the locks directory; the second needs a file
-        # inside it that does not exist yet, which is what the mode denies.
-        assert card.apply_write("first.md", "one\n").message == "Written: first.md"
-        locks_dir = lock_file_for(meta_dir_for(WORKSPACE_PATH), "first.md").parent
-        assert locks_dir.is_dir()
+        lock_file_for(meta_dir_for(WORKSPACE_PATH), "second.md").mkdir(parents=True)
 
-        locks_dir.chmod(0o500)
-        try:
-            with caplog.at_level("WARNING"):
-                outcome = card.apply_write("second.md", "two\n")
-        finally:
-            locks_dir.chmod(0o700)
+        with caplog.at_level("WARNING"):
+            outcome = card.apply_write("second.md", "two\n")
 
         assert outcome.message == "Written: second.md"
         assert (workspace_tree / "second.md").read_text(encoding="utf-8") == "two\n"
         assert any("mutating unserialised" in record.message for record in caplog.records)
 
-    def test_the_same_write_under_a_writable_directory_takes_the_lock(
+    def test_the_same_write_with_nothing_in_the_way_takes_the_lock(
         self, orchestrator_proxy: FakeOrchestratorProxy, workspace_tree: Path
     ) -> None:
         """The positive control: without it, a write that never locks would pass above."""
@@ -268,33 +255,19 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
     before the mutation returns, so no window is opened by it.
     """
 
-    _PROBE = """
-        import fcntl, os, sys
-
-        handle = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print("ACQUIRED", flush=True)
-        except OSError:
-            print("BLOCKED", flush=True)
-        """
-
     def _probe_during_accept(
         self,
         card: WorkspaceTool,
         workspaces_root: Path,
-        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> list[str]:
         """Run the non-blocking probe from a second interpreter inside every ``_accept``."""
-        probe = tmp_path / "probe.py"
-        probe.write_text(textwrap.dedent(self._PROBE), encoding="utf-8")
         seen: list[str] = []
         real = WorkspaceTool._accept
 
         def probing(this: WorkspaceTool, path: str, data: bytes) -> None:
             lock_path = lock_file_for(meta_dir_for(WORKSPACE_PATH), path)
-            seen.append(run_child(probe, workspaces_root, str(lock_path)).out)
+            seen.append(run_child(_PROBE, workspaces_root, str(lock_path)).out)
             real(this, path, data)
 
         monkeypatch.setattr(WorkspaceTool, "_accept", probing)
@@ -305,13 +278,12 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
         orchestrator_proxy: FakeOrchestratorProxy,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A write: the probe is blocked, so the refresh is inside the region."""
         card = WorkspaceTool(workspace_id=WORKSPACE_NAME)
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
-        seen = self._probe_during_accept(card, workspaces_root, tmp_path, monkeypatch)
+        seen = self._probe_during_accept(card, workspaces_root, monkeypatch)
 
         assert card.apply_write("notes.md", "mine\n").message == "Written: notes.md"
 
@@ -322,7 +294,6 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
         orchestrator_proxy: FakeOrchestratorProxy,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
     ) -> None:
         """The positive control, without which ``BLOCKED`` proves nothing.
 
@@ -334,18 +305,15 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
         card = WorkspaceTool(workspace_id=WORKSPACE_NAME)
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
         card.apply_write("notes.md", "mine\n")
-        probe = tmp_path / "probe.py"
-        probe.write_text(textwrap.dedent(self._PROBE), encoding="utf-8")
 
         lock_path = lock_file_for(meta_dir_for(WORKSPACE_PATH), "notes.md")
-        assert run_child(probe, workspaces_root, str(lock_path)).out == "ACQUIRED"
+        assert run_child(_PROBE, workspaces_root, str(lock_path)).out == "ACQUIRED"
 
     def test_every_publishing_mutation_refreshes_inside_the_region(
         self,
         orchestrator_proxy: FakeOrchestratorProxy,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """``edit``, ``multi_edit`` and ``patch`` publish through their own paths.
@@ -361,7 +329,7 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
         read(card, "a.py")
         read(card, "b.py")
-        seen = self._probe_during_accept(card, workspaces_root, tmp_path, monkeypatch)
+        seen = self._probe_during_accept(card, workspaces_root, monkeypatch)
 
         assert card.apply_edit("a.py", "x = 1", "x = 10").status is not None
         assert (
@@ -584,17 +552,6 @@ class TestAnEnabledCardCommitsInsideTheJournalHold:
     stated there, so that is where a violation of it shows up.
     """
 
-    _PROBE = """
-        import fcntl, os, sys
-
-        handle = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print("ACQUIRED", flush=True)
-        except OSError:
-            print("BLOCKED", flush=True)
-        """
-
     @staticmethod
     def _lock_path() -> Path:
         """The journal lock file, from the journal module's own two constants.
@@ -610,18 +567,11 @@ class TestAnEnabledCardCommitsInsideTheJournalHold:
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
         return card
 
-    def _written_probe(self, tmp_path: Path) -> Path:
-        """The probe script on disk."""
-        probe = tmp_path / "journal_probe.py"
-        probe.write_text(textwrap.dedent(self._PROBE), encoding="utf-8")
-        return probe
-
     def test_no_other_process_can_take_the_journal_lock_while_a_commit_runs(
         self,
         orchestrator_proxy: FakeOrchestratorProxy,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A card's accepted write commits with every other committer held out.
@@ -637,14 +587,13 @@ class TestAnEnabledCardCommitsInsideTheJournalHold:
         positive control below.
         """
         card = self._journalling_card(orchestrator_proxy)
-        probe = self._written_probe(tmp_path)
         seen: list[str] = []
         real = GitJournal._staged_commit
 
         def probing(
             this: GitJournal, add_args: list[str], identity: Identity, subject: str, body: str
         ) -> None:
-            seen.append(run_child(probe, workspaces_root, str(self._lock_path())).out)
+            seen.append(run_child(_PROBE, workspaces_root, str(self._lock_path())).out)
             real(this, add_args, identity, subject, body)
 
         monkeypatch.setattr(GitJournal, "_staged_commit", probing)
@@ -659,7 +608,6 @@ class TestAnEnabledCardCommitsInsideTheJournalHold:
         orchestrator_proxy: FakeOrchestratorProxy,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
     ) -> None:
         """The positive control, and it is mandatory rather than decoration.
 
@@ -676,9 +624,8 @@ class TestAnEnabledCardCommitsInsideTheJournalHold:
         """
         card = self._journalling_card(orchestrator_proxy)
         assert card.apply_write("notes.md", "mine\n").message == "Written: notes.md"
-        probe = self._written_probe(tmp_path)
 
-        assert run_child(probe, workspaces_root, str(self._lock_path())).out == "ACQUIRED"
+        assert run_child(_PROBE, workspaces_root, str(self._lock_path())).out == "ACQUIRED"
 
 
 # ---------------------------------------------------------------------------

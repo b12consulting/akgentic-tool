@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -226,7 +227,10 @@ class TestFilesystemWriteAtomicity:
             thread.start()
             try:
                 while not finished.is_set():
-                    observed = target.read_bytes()
+                    try:
+                        observed = target.read_bytes()
+                    except PermissionError:  # Windows, while the file is being replaced
+                        continue
                     if observed == payload_a or observed == payload_b:
                         whole.add(observed[:1])
                     else:
@@ -285,6 +289,7 @@ class TestFilesystemWriteAtomicity:
         assert sorted(child.name for child in directory.iterdir()) == ["keep.txt"]
         assert (directory / "keep.txt").read_bytes() == b"original"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits")
     def test_overwrite_preserves_the_existing_file_mode(self, tmp_path: Path) -> None:
         """Staging must not carry ``mkstemp``'s 0600 onto the published file.
 
@@ -461,6 +466,7 @@ class TestFilesystemWriteMany:
         assert list(root.iterdir()) == []
         assert not (tmp_path / "escape.txt").exists()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits")
     def test_it_preserves_an_existing_files_mode(self, tmp_path: Path) -> None:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         target = tmp_path / "team-1" / "script.sh"
@@ -486,7 +492,7 @@ class TestFilesystemWriteMany:
             while not stop.is_set():
                 try:
                     seen.append(target.read_bytes())
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError):  # the second: Windows, mid-replace
                     continue
 
         thread = threading.Thread(target=reader)
@@ -501,6 +507,40 @@ class TestFilesystemWriteMany:
 
         assert seen
         assert all(observed in (old, new) for observed in seen)
+
+
+# ---------------------------------------------------------------------------
+# A path that names no file
+# ---------------------------------------------------------------------------
+
+
+class TestAPathThatNamesNoFile:
+    """The error says why on every platform; Windows alone would say "denied" or "missing"."""
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            lambda fs, path: fs.read(path),
+            lambda fs, path: fs.read_bytes(path),
+            lambda fs, path: fs.write(path, b"new"),
+            lambda fs, path: fs.write_many([WriteEntry(path=path, data=b"new")]),
+            lambda fs, path: fs.delete(path),
+        ],
+        ids=["read", "read_bytes", "write", "write_many", "delete"],
+    )
+    def test_the_reason_is_named(
+        self, tmp_path: Path, operation: Callable[[Filesystem, str], object]
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("docs/a.txt", b"kept")
+
+        with pytest.raises(IsADirectoryError):
+            operation(fs, "docs")
+        for through_a_file in ("docs/a.txt/x", "docs/a.txt/x/y"):
+            with pytest.raises(NotADirectoryError):
+                operation(fs, through_a_file)
+
+        assert fs.read("docs/a.txt") == b"kept"
 
 
 # ---------------------------------------------------------------------------

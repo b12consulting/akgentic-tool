@@ -575,7 +575,7 @@ class YamlDocumentStore:
         old inode number.
         """
         file = self._file(tree_key, path)
-        file.unlink(missing_ok=True)
+        locks.retry_while_open(lambda: file.unlink(missing_ok=True))
         _forget(file)
 
     def list_summaries(self, tree_key: str) -> list[DocumentSummary]:

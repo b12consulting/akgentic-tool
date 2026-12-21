@@ -448,7 +448,7 @@ class TestAnchoredTable:
         self, wired_card: WorkspaceTool, workspace_tree: Path
     ) -> None:
         source = workspace_tree / "main.py"
-        source.write_text("def  foo():\n    pass\n", encoding="utf-8")
+        source.write_bytes(b"def  foo():\n    pass\n")
         read(wired_card, "main.py")
 
         # A single space where the file has two: only an approximate strategy

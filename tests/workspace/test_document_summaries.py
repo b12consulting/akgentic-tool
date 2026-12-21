@@ -238,10 +238,10 @@ class TestTheSummaryMap:
             )
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         elif leg == "mtime":
-            file.write_text(file.read_text().replace("status: embedding", "status: splitting"))
+            file.write_bytes(file.read_bytes().replace(b"status: embedding", b"status: splitting"))
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
         else:
-            file.write_text(file.read_text().replace("reason: short", "reason: rather longer"))
+            file.write_bytes(file.read_bytes().replace(b"reason: short", b"reason: rather longer"))
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(file)
 
@@ -409,7 +409,7 @@ class TestTheSummaryMap:
         file = _record_file("f.md")
         before = os.stat(file)
 
-        file.write_text(file.read_text().replace("status: embedding", "status: splitting"))
+        file.write_bytes(file.read_bytes().replace(b"status: embedding", b"status: splitting"))
         os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(file)
         assert (after.st_ino, after.st_mtime_ns, after.st_size) == (

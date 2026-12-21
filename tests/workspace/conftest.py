@@ -289,6 +289,7 @@ def _git(tree: Path, *args: str) -> str:
         cwd=tree,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         env=env,
         check=False,

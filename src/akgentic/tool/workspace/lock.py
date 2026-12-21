@@ -55,6 +55,7 @@ from uuid import uuid4
 from pydantic import ValidationError, model_validator
 
 from akgentic.core.utils.serializer import SerializableBaseModel
+from akgentic.tool.core.locks import retry_while_open
 from akgentic.tool.workspace.workspace import meta_dir_for
 
 logger = logging.getLogger(__name__)
@@ -450,7 +451,7 @@ class FileLockBackend:
             return
         if held.run_id != run_id:
             return
-        marker.unlink(missing_ok=True)
+        retry_while_open(lambda: marker.unlink(missing_ok=True))
 
     def holder(self, tree_key: str, budget_s: float) -> LockMarker | None:
         """Return the hold *tree_key* is under, or ``None`` — see :meth:`LockBackend.holder`.

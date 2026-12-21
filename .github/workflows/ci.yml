@@ -67,7 +67,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Checkout akgentic-tool
         uses: actions/checkout@v6
@@ -89,10 +89,5 @@ jobs:
       - name: Import the package
         run: uv run --no-sync python -c "import akgentic.tool"
 
-      - name: Run the portable tests
-        run: >
-          uv run --no-sync pytest -rs --timeout=180
-          tests/workspace/test_locks_spine.py
-          tests/vector_store/test_local.py
-          tests/test_windows_portability.py
-          tests/workspace/test_document_summaries.py::TestTheSummaryMap::test_a_warm_listing_parses_nothing
+      - name: Run tests
+        run: uv run --no-sync pytest tests/ -rs --timeout=180 --durations=20

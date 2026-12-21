@@ -149,6 +149,22 @@ def _open_lock(lock_path: Path) -> int:
     return handle
 
 
+def retry_while_open(operation: Callable[[], object]) -> None:
+    """Run *operation*, a replace or a delete that a reader's open file may refuse on Windows.
+
+    It is retried there for about a second, then the original error is raised. POSIX
+    never refuses, so it runs once.
+    """
+    if sys.platform == "win32":
+        for _ in range(100):
+            try:
+                operation()
+                return
+            except PermissionError:
+                time.sleep(0.01)
+    operation()
+
+
 def atomic_write(target: Path, payload: str | bytes) -> None:
     """Write *payload* to a temp file beside *target*, then replace it in one step.
 
@@ -180,7 +196,7 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        Path(tmp).replace(target)
+        retry_while_open(lambda: Path(tmp).replace(target))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

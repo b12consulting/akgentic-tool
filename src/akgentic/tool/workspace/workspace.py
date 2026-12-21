@@ -18,6 +18,7 @@ because that is the only other function that turns a name into a tree.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -31,6 +32,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from akgentic.core.utils.serializer import SerializableBaseModel
+from akgentic.tool.core.locks import retry_while_open
 from akgentic.tool.workspace.models import (
     GIT_DIR_SUFFIX,
     META_DIR_SUFFIX,
@@ -285,6 +287,24 @@ class Filesystem:
             raise PathEscapeError(f"Path '{path}' escapes workspace root")
         return resolved
 
+    def _resolve_file(self, path: str) -> Path:
+        """:meth:`resolve_path` for a file, refusing what cannot be one.
+
+        Checked here because Windows does not name the reason: it reports a
+        directory as a permission error, and a path through a file as a missing one.
+
+        Raises:
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
+            PermissionError: if *path* escapes the workspace root.
+        """
+        resolved = self.resolve_path(path)
+        if resolved.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(resolved))
+        if not next(parent for parent in resolved.parents if parent.exists()).is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(resolved))
+        return resolved
+
     def read(self, path: str) -> bytes:
         """Return the contents of *path* as bytes.
 
@@ -292,8 +312,7 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        return resolved.read_bytes()
+        return self._resolve_file(path).read_bytes()
 
     def read_bytes(self, path: str) -> bytes:
         """Return the raw bytes of *path* with no decoding or pagination.
@@ -302,8 +321,7 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        return resolved.read_bytes()
+        return self._resolve_file(path).read_bytes()
 
     def write(self, path: str, data: bytes) -> None:
         """Atomically write *data* to *path*, creating missing parent directories.
@@ -338,7 +356,7 @@ class Filesystem:
         """
         staged, resolved = self._stage(path, data)
         try:
-            os.replace(staged, resolved)
+            retry_while_open(lambda: os.replace(staged, resolved))
         except BaseException:
             # Cleanup must not mask the failure that caused it — whatever made the
             # publish fail will often make the unlink fail in the same way.
@@ -385,7 +403,7 @@ class Filesystem:
             raise
         for index, (source, target) in enumerate(staged):
             try:
-                os.replace(source, target)
+                retry_while_open(lambda: os.replace(source, target))
             except BaseException:
                 for pending, _ in staged[index:]:
                     with contextlib.suppress(OSError):
@@ -406,7 +424,7 @@ class Filesystem:
         Raises:
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
+        resolved = self._resolve_file(path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
         # The ".tmp" suffix is part of the shape three other things match on, and
         # the shape is what makes a staging file recognisable as one: the startup
@@ -441,8 +459,7 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        resolved.unlink()
+        self._resolve_file(path).unlink()
 
     def list(self, path: str = "") -> list[FileEntry]:
         """List immediate children of *path* (non-recursive).

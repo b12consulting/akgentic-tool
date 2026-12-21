@@ -21,7 +21,6 @@ prove a filter or a file name would be ceremony.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
 import pytest
@@ -756,7 +755,6 @@ class TestTwoProcessesPublishingAtOnce:
         assert [line for line in messages if line.startswith("BOUND")] == messages, messages
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
 class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     """``CardGate._hold``'s stated choice, copied rather than re-decided.
 
@@ -766,20 +764,16 @@ class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     on the tree.
     """
 
-    def test_a_bind_still_lands_when_the_locks_directory_is_unwritable(
+    def test_a_bind_still_lands_when_the_lock_file_cannot_be_opened(
         self,
         orchestrator_proxy: FakeOrchestratorProxy,
         workspace_tree: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        meta = meta_dir_for(WORKSPACE_PATH)
-        (meta / LOCKS_DIR_NAME).mkdir(parents=True, exist_ok=True)
-        (meta / LOCKS_DIR_NAME).chmod(0o500)
-        try:
-            with caplog.at_level("WARNING"):
-                bind(orchestrator_proxy, workspace_rag_index=True)
-        finally:
-            (meta / LOCKS_DIR_NAME).chmod(0o700)
+        (meta_dir_for(WORKSPACE_PATH) / LOCKS_DIR_NAME / POLICY_LOCK_NAME).mkdir(parents=True)
+
+        with caplog.at_level("WARNING"):
+            bind(orchestrator_proxy, workspace_rag_index=True)
 
         assert any("publishing unserialised" in record.message for record in caplog.records)
         assert policy_on_disk() is not None

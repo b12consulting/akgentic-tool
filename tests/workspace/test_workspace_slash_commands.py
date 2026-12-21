@@ -13,6 +13,7 @@ human mode — no view check, the commit attributed to ``human``.
 from __future__ import annotations
 
 import shlex
+import sys
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -86,7 +87,7 @@ def populate(tree: Path, files: dict[str, str]) -> None:
     for relative, body in files.items():
         target = tree / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(body, encoding="utf-8")
+        target.write_bytes(body.encode("utf-8"))
 
 
 def lock_files() -> set[str]:
@@ -887,6 +888,9 @@ def local_exec_card(
     del observer
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows has no bash: the one it finds first launches WSL"
+)
 class TestWorkspaceExecOnARealShell:
     def test_a_pipe_reports_a_count(
         self, local_exec_card: tuple[WorkspaceTool, ExecHarness], workspace_tree: Path

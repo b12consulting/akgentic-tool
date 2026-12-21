@@ -121,8 +121,10 @@ def _pattern_escapes(pattern: str) -> bool:
     Returns:
         True when the pattern is absolute or carries a ``..`` component.
     """
-    candidate = PurePosixPath(pattern)
-    return candidate.is_absolute() or ".." in candidate.parts
+    # ``anchor``, not ``is_absolute()``: on Windows ``/etc`` and ``C:x`` are not absolute,
+    # and ``Path.glob`` refuses them all the same.
+    candidate = Path(pattern)
+    return bool(candidate.anchor) or ".." in candidate.parts
 
 
 def _maybe_resize(data: bytes, suffix: str, max_dim: int, root: Path, path: str) -> bytes:

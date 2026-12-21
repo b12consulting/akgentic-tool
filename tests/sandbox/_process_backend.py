@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
-import resource
+import signal
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -25,7 +25,20 @@ from akgentic.tool.sandbox.backend import (
     validate_command,
 )
 
+if sys.platform != "win32":
+    import resource
+
 logger = logging.getLogger(__name__)
+
+#: What a killed child reports. Windows has no signals: ``TerminateProcess`` ends it with 1.
+KILLED_EXIT_CODE = 1 if sys.platform == "win32" else -signal.SIGKILL
+
+#: A command that outlives every budget here, as **one** process. On Windows Git's ``sh`` is
+#: a launcher: killing it would leave the real shell holding the pipes. Never shorten the
+#: budget it runs under: the budget would end the run, and hide a missing kill.
+LONG_COMMAND = (
+    "python -c 'import time; time.sleep(30)'" if sys.platform == "win32" else "sh -c 'sleep 30'"
+)
 
 # Environment variables safe to pass through to sandboxed subprocesses.
 # Keeps tools like git/xcode-select functional on macOS while stripping
@@ -50,6 +63,7 @@ _SAFE_ENV_KEYS: frozenset[str] = frozenset(
         "CURL_CA_BUNDLE",
         "GIT_EXEC_PATH",
         "GIT_TEMPLATE_DIR",
+        "SYSTEMROOT",  # Windows: Python does not start without it
     }
 )
 
@@ -143,13 +157,14 @@ class LocalBackend(ProcessBackend):
         assert self.workspace_path is not None
         effective_cwd = self.workspace_path / cwd if cwd else self.workspace_path
         logger.debug("LocalBackend exec: cmd=%r cwd=%s", cmd, effective_cwd)
+        posix = sys.platform != "win32"  # Windows has neither resource limits nor process groups
         try:
             return self._run(
                 validate_command(cmd),
                 cwd=str(effective_cwd),
                 timeout=DEFAULT_BACKEND_TIMEOUT_S if timeout is None else timeout,
-                preexec_fn=_make_preexec(),
-                process_group=True,
+                preexec_fn=_make_preexec() if posix else None,
+                process_group=posix,
                 env=_make_sandbox_env(),
             )
         except FileNotFoundError:
