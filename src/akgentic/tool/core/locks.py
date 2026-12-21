@@ -105,7 +105,8 @@ def hold(
     before the lock existed at all. The caller supplies the reporting because the
     four families degrade into four different operator sentences, under four
     logger names; one generic sentence from here would destroy four diagnostics
-    to save four lines.
+    to save four lines. A caller that must not run unserialised passes an
+    *on_failure* that raises: the block is then never entered.
 
     Every descriptor this opens is closed on every path, including a partial
     acquisition that failed part-way through the sequence.

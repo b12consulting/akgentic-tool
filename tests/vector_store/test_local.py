@@ -386,71 +386,6 @@ class TestAWriteIsAtomicAndLockGuarded:
 
         assert events == ["hold-enter", "publish", "hold-exit"]
 
-    def test_a_second_process_cannot_publish_while_the_lock_is_held(self, tmp_path: Path) -> None:
-        """The exclusion is a file lock, and only a second **process** can prove it.
-
-        **This spec exists because the obvious one is inert.** Watching the hold
-        enter and exit around the publish, or contending two threads, both stay
-        green with the file lock deleted outright: the thread lock still
-        serialises everything inside one interpreter, and the context manager
-        still enters and exits. A ``threading.Lock`` excludes nothing across a
-        mount — which is the whole reason the file lock is there — so the
-        falsifying case has to be a real second interpreter.
-
-        The parent takes the collection's hold **directly**, by the same path the
-        backend derives, and watches a child that has been started and has said so
-        fail to publish until the hold is released.
-        """
-        import textwrap
-        import time
-
-        backend_over(tmp_path, SHARED).add(SHARED, [entry("c1")])
-        before = (index_dir(tmp_path) / INDEX_FILE).stat().st_mtime_ns
-        script = tmp_path / "other_process.py"
-        script.write_text(
-            textwrap.dedent(f"""
-                from akgentic.tool.vector_store.backends.local import LocalBackend
-                from akgentic.tool.vector_store.protocol import VectorStoreParam
-                from akgentic.tool.vector_store.vector import VectorEntry
-
-                print("started", flush=True)
-                backend = LocalBackend(root={str(tmp_path)!r})
-                backend.create_collection({SHARED!r}, VectorStoreParam(dimension=2))
-                backend.add(
-                    {SHARED!r},
-                    [
-                        VectorEntry(
-                            ref_type="chunk",
-                            ref_id="from-the-other-process",
-                            text="body",
-                            vector=[0.0, 1.0],
-                            scope={SCOPE!r},
-                        )
-                    ],
-                )
-                print("published", flush=True)
-            """),
-            encoding="utf-8",
-        )
-
-        with file_lock.raw_lock(tmp_path / LOCKS_DIR_NAME / f"{LOCK_FILE_PREFIX}{SHARED}"):
-            child = subprocess.Popen(
-                [sys.executable, str(script)], stdout=subprocess.PIPE, text=True
-            )
-            assert child.stdout is not None
-            assert child.stdout.readline().strip() == "started"
-            deadline = time.monotonic() + 0.5
-            while time.monotonic() < deadline:
-                assert (index_dir(tmp_path) / INDEX_FILE).stat().st_mtime_ns == before, (
-                    "the other process published while the lock was held"
-                )
-                time.sleep(0.02)
-
-        assert child.wait(timeout=30) == 0
-        reader = backend_over(tmp_path, SHARED)
-        found = {hit.ref_id for hit in reader.search(SHARED, [0.0, 1.0], 5, scope=SCOPE).hits}
-        assert found == {"c1", "from-the-other-process"}
-
     @pytest.mark.parametrize("method", ["search", "keyword_search"])
     def test_a_search_excludes_another_process(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
@@ -499,17 +434,11 @@ class TestAWriteIsAtomicAndLockGuarded:
     def test_two_processes_writing_at_once_lose_no_update(self, tmp_path: Path) -> None:
         """The hold spans read-modify-publish, and is **exclusive** — both, or updates vanish.
 
-        **Three inert formulations were tried before this one.** Watching the
-        hold's enter and exit around the publish stays green when the lock is
-        deleted; contending two threads stays green for the same reason; and even
-        the blocked-child spec above stays green when the hold is released
-        immediately after it is taken, or downgraded to a shared one, because the
-        *acquire* still waits behind an externally held exclusive lock.
-
-        What none of those survive is two real writers. Each ``add`` re-reads
-        under its own hold and publishes the union, so with the hold correct every
-        row lands; with the hold released early, or taken shared, two processes
-        read the same version and the second publication overwrites the first.
+        Only two real writers prove it. Watching the hold's enter and exit, or
+        contending two threads, stays green with the lock deleted. Here each ``add``
+        re-reads under its own hold and publishes the union; with the hold missing,
+        released early or taken shared, two processes read the same version and the
+        second publication overwrites the first.
         """
         import textwrap
 

@@ -49,5 +49,5 @@ if __name__ == "__main__":
     try:
         with raw_lock(Path(sys.argv[1])):
             print("ACQUIRED", flush=True)
-    except OSError:
+    except (BlockingIOError, PermissionError):  # what flock and msvcrt raise on contention
         print("BLOCKED", flush=True)

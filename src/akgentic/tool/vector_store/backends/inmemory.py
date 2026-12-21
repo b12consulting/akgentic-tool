@@ -114,18 +114,7 @@ def _keyword_hits(
 
 
 def _map_search_hits(index: VectorIndex, results: list[tuple[str, float]]) -> list[SearchHit]:
-    """Convert raw ``(ref_id, score)`` tuples to ``SearchHit`` models.
-
-    Builds a lookup from ``VectorIndex._entries`` for O(1) metadata
-    resolution.
-
-    Args:
-        index: The VectorIndex that produced the results.
-        results: Raw search output from ``search_cosine``.
-
-    Returns:
-        List of ``SearchHit`` models with full metadata.
-    """
+    """Resolve raw ``(ref_id, score)`` tuples to hits carrying the entry's metadata."""
     entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
     hits: list[SearchHit] = []
     for ref_id, score in results:
@@ -142,13 +131,6 @@ def _matches(entry: VectorEntry, filters: dict[str, Any]) -> bool:
 
     A filter value may be a scalar (equality) or a list/tuple/set
     (match-any). Keys that name no field on ``VectorEntry`` never match.
-
-    Args:
-        entry: The candidate entry.
-        filters: Field-name to expected-value(s) mapping.
-
-    Returns:
-        ``True`` when every filter is satisfied.
     """
     for key, expected in filters.items():
         actual = getattr(entry, key, None)
@@ -164,10 +146,9 @@ def _filtered_search(
     index: VectorIndex,
     query_vector: list[float],
     top_k: int,
-    query: VectorQuery | None = None,
-    *,
-    scope: str | None = None,
-    path_prefix: str | None = None,
+    query: VectorQuery | None,
+    scope: str | None,
+    path_prefix: str | None,
 ) -> list[SearchHit]:
     """Apply predicates / ``filters`` / ``score_threshold``, then cut to ``top_k``.
 
@@ -175,17 +156,6 @@ def _filtered_search(
     constraints never starve the result the way filtering a pre-cut top-k
     would. The ``scope`` / ``path_prefix`` predicates and the ``query``
     refinements are ANDed together.
-
-    Args:
-        index: The VectorIndex to search.
-        query_vector: Query embedding vector.
-        top_k: Maximum number of results to return after filtering.
-        query: Optional refinement carrying filters and/or a score threshold.
-        scope: Restrict to entries carrying this ``scope``.
-        path_prefix: Restrict to entries whose ``path`` starts with this.
-
-    Returns:
-        Up to ``top_k`` matching ``SearchHit`` models, best score first.
     """
     candidates = index.search_cosine(query_vector, len(index) or top_k)
     entries_by_id: dict[str, VectorEntry] = {e.ref_id: e for e in index._entries}
@@ -225,7 +195,7 @@ def _similarity_hits(
     refined = query is not None and (bool(query.filters) or query.score_threshold is not None)
     if not scoped and not refined:
         return _map_search_hits(index, index.search_cosine(query_vector, top_k))
-    return _filtered_search(index, query_vector, top_k, query, scope=scope, path_prefix=path_prefix)
+    return _filtered_search(index, query_vector, top_k, query, scope, path_prefix)
 
 
 class InMemoryBackend:
