@@ -111,8 +111,8 @@ EXEC_LOCK_FILENAME = "exec.lock"
 
 One tree, one marker: this hold is over the **whole** tree, exactly as the
 actor's lease was. The ``flock`` families are a different mechanism in different
-files — an ``fcntl.flock`` under ``<meta>/locks/``, taken and released inside one
-operation, whose idiom lives in :mod:`akgentic.tool.workspace.locks` and whose
+files — a file lock under ``<meta>/locks/``, taken and released inside one
+operation, whose idiom lives in :mod:`akgentic.tool.core.locks` and whose
 four lock files belong to the write, journal, document-record and tree-policy
 capabilities. The two must not be confused: this one fences a shell command whose
 write set is unknowable, those ones close a check-then-write window on a named
@@ -435,7 +435,7 @@ class FileLockBackend:
         """
         marker = self._marker(tree_key)
         try:
-            raw = marker.read_text()
+            raw = marker.read_text(encoding="utf-8")
         except FileNotFoundError:
             return
         try:
@@ -482,7 +482,7 @@ class FileLockBackend:
         """
         marker = self._marker(tree_key)
         try:
-            raw = marker.read_text()
+            raw = marker.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
         try:
@@ -509,7 +509,7 @@ class FileLockBackend:
             return None
         run_id = new_run_id()
         try:
-            with os.fdopen(fd, "w") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(
                     LockMarker(
                         run_id=run_id,

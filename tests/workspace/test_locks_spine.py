@@ -1,7 +1,7 @@
 """The spine every lock family stands on, and the four families it must not merge.
 
 Story 57-2 collapsed four spellings of one ``flock`` idiom onto
-:mod:`akgentic.tool.workspace.locks`. The danger in that move is not that the
+:mod:`akgentic.tool.core.locks`. The danger in that move is not that the
 helper is wrong — the existing cross-process specs in ``test_gate_locks.py``,
 ``test_record_lock.py`` and ``test_tree_policy.py`` would catch a broken hold, and
 they pass untouched. The danger is that **four idioms collapse into four locks**:
@@ -16,45 +16,54 @@ So this module guards the three things those specs cannot see:
 * each of the four call sites still reports its **own** degradation, under its own
   logger — the diagnostic a generic helper would have flattened;
 * the four families still resolve to four distinct files, and holding one does not
-  exclude another. That last one **forks**, because ``flock`` belongs to the open
-  file description and two objects in one interpreter prove nothing about it.
+  exclude another. That last one asks **a second process**, because two objects in
+  one interpreter prove nothing about a file lock.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import os
-import textwrap
+import shutil
+import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from akgentic.tool.workspace import locks
+from akgentic.tool.core import locks
 from akgentic.tool.workspace.documents.store import YamlDocumentStore
 from akgentic.tool.workspace.journal import JOURNAL_LOCK_FILENAME, GitJournal
 from akgentic.tool.workspace.rag import POLICY_LOCK_NAME, _policy_hold
 from akgentic.tool.workspace.tool import WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for
 from akgentic.tool.workspace.write.gate import lock_file_for
+from tests import file_lock
 from tests.workspace.conftest import (
     WORKSPACE_NAME,
     WORKSPACE_PATH,
     FakeActorToolObserver,
     FakeOrchestratorProxy,
     run_child,
+    start_child,
 )
 
 _PERMITTED_IMPORTS = {
     "__future__",
     "collections.abc",
     "contextlib",
+    "errno",
     "fcntl",
     "logging",
+    "msvcrt",
     "os",
     "pathlib",
+    "sys",
     "tempfile",
+    "time",
     "typing",
 }
 """What the spine may name. Everything here ships with CPython."""
@@ -66,6 +75,13 @@ A failure bound rather than a delay: a spine that de-duplicates crosses it in
 microseconds, and one that does not never crosses it at all. Matched to
 ``conftest.HANDSHAKE_TIMEOUT_S`` because it is the same kind of budget.
 """
+
+
+_DESCRIPTOR_RANGE = 1024
+"""How many descriptor numbers a leak is looked for in; the OS hands out the lowest free one."""
+
+_PAST_LK_LOCK_S = 13.0
+"""Longer than ``msvcrt``'s ``LK_LOCK`` waits before it gives up, about ten seconds."""
 
 
 def _held_within_budget(
@@ -154,28 +170,27 @@ class TestTheSpineImportsOnlyTheStandardLibrary:
         assert _imported_modules(_locks_source()) & _PERMITTED_IMPORTS
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
 class TestEachFamilyKeepsItsOwnDegradationSentence:
     """AC 4 — four operator diagnostics that a generic helper would have flattened.
 
-    Each family degrades on an unwritable ``<meta>/locks/`` with **its own
+    Each family degrades on an unusable ``<meta>/locks/`` with **its own
     sentence, under its own logger**. That is worth a spec because the cheap way
     to write the spine is to log once inside it, which reads as a tidy-up and
     silently replaces four diagnostics with one that names no capability.
 
     The logger name is asserted alongside the sentence: a helper that logged all
-    four sentences itself, through ``akgentic.tool.workspace.locks``, would
+    four sentences itself, through ``akgentic.tool.core.locks``, would
     satisfy a fragment-only assertion while losing exactly what makes the warning
     useful in a log.
     """
 
     @staticmethod
-    def _sealed_locks_dir() -> Path:
-        """An existing ``<meta>/locks/`` that no new lock file can be created in."""
+    def _obstruct_locks_dir() -> None:
+        """Put a regular file where ``<meta>/locks/`` belongs, so no lock can be created."""
         locks_dir = meta_dir_for(WORKSPACE_PATH) / locks.LOCKS_DIR_NAME
-        locks_dir.mkdir(parents=True, exist_ok=True)
-        locks_dir.chmod(0o500)
-        return locks_dir
+        shutil.rmtree(locks_dir, ignore_errors=True)
+        locks_dir.parent.mkdir(parents=True, exist_ok=True)
+        locks_dir.touch()
 
     @staticmethod
     def _warnings(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str]]:
@@ -191,12 +206,9 @@ class TestEachFamilyKeepsItsOwnDegradationSentence:
         card = WorkspaceTool(workspace_id=WORKSPACE_NAME)
         card.observer(FakeActorToolObserver(orchestrator_proxy, name="alice"))
         assert card.apply_write("first.md", "one\n").message == "Written: first.md"
-        locks_dir = self._sealed_locks_dir()
-        try:
-            with caplog.at_level("WARNING"):
-                assert card.apply_write("second.md", "two\n").message == "Written: second.md"
-        finally:
-            locks_dir.chmod(0o700)
+        self._obstruct_locks_dir()
+        with caplog.at_level("WARNING"):
+            assert card.apply_write("second.md", "two\n").message == "Written: second.md"
 
         assert any(
             name == "akgentic.tool.workspace.write.gate" and "mutating unserialised" in message
@@ -208,12 +220,9 @@ class TestEachFamilyKeepsItsOwnDegradationSentence:
     ) -> None:
         meta = meta_dir_for(WORKSPACE_PATH)
         journal = GitJournal(workspace_tree, enabled=True, timeout_s=60.0, meta_dir=meta)
-        locks_dir = self._sealed_locks_dir()
-        try:
-            with caplog.at_level("WARNING"), journal._holding():
-                pass
-        finally:
-            locks_dir.chmod(0o700)
+        self._obstruct_locks_dir()
+        with caplog.at_level("WARNING"), journal._holding():
+            pass
 
         assert any(
             name == "akgentic.tool.workspace.journal" and "committing unserialised" in message
@@ -224,12 +233,9 @@ class TestEachFamilyKeepsItsOwnDegradationSentence:
         self, workspace_tree: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         store = YamlDocumentStore()
-        locks_dir = self._sealed_locks_dir()
-        try:
-            with caplog.at_level("WARNING"), store.hold(WORKSPACE_PATH, "a.md"):
-                pass
-        finally:
-            locks_dir.chmod(0o700)
+        self._obstruct_locks_dir()
+        with caplog.at_level("WARNING"), store.hold(WORKSPACE_PATH, "a.md"):
+            pass
 
         assert any(
             name == "akgentic.tool.workspace.documents.store"
@@ -241,12 +247,9 @@ class TestEachFamilyKeepsItsOwnDegradationSentence:
         self, workspace_tree: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         meta = meta_dir_for(WORKSPACE_PATH)
-        locks_dir = self._sealed_locks_dir()
-        try:
-            with caplog.at_level("WARNING"), _policy_hold(meta, WORKSPACE_PATH):
-                pass
-        finally:
-            locks_dir.chmod(0o700)
+        self._obstruct_locks_dir()
+        with caplog.at_level("WARNING"), _policy_hold(meta, WORKSPACE_PATH):
+            pass
 
         assert any(
             name == "akgentic.tool.workspace.rag" and "publishing unserialised" in message
@@ -277,20 +280,11 @@ class TestTheFourFamiliesStayFour:
     stay green if two families were pointed at one file — that failure shows up as
     contention between unrelated operations, not as a broken lock.
 
-    The probe forks and takes a **non-blocking** ``LOCK_EX``, so a collapse is
+    The probe is a second process taking a **non-blocking** lock, so a collapse is
     reported as ``BLOCKED`` rather than as a hung test.
     """
 
-    _PROBE = """
-        import fcntl, os, sys
-
-        handle = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print("ACQUIRED", flush=True)
-        except OSError:
-            print("BLOCKED", flush=True)
-        """
+    _PROBE = Path(file_lock.__file__)
 
     @staticmethod
     def _family_paths() -> dict[str, Path]:
@@ -306,11 +300,6 @@ class TestTheFourFamiliesStayFour:
             "record": YamlDocumentStore()._lock_file(WORKSPACE_PATH, "a.md"),
             "policy": meta / locks.LOCKS_DIR_NAME / POLICY_LOCK_NAME,
         }
-
-    def _written_probe(self, tmp_path: Path) -> Path:
-        probe = tmp_path / "family_probe.py"
-        probe.write_text(textwrap.dedent(self._PROBE), encoding="utf-8")
-        return probe
 
     def test_the_four_families_resolve_to_four_distinct_files(self, workspace_tree: Path) -> None:
         """Four names, one directory — the structural half of the property."""
@@ -330,7 +319,6 @@ class TestTheFourFamiliesStayFour:
         probed: str,
         workspaces_root: Path,
         workspace_tree: Path,
-        tmp_path: Path,
     ) -> None:
         """A second process takes family *probed* while this one holds *held*.
 
@@ -340,13 +328,12 @@ class TestTheFourFamiliesStayFour:
         a refactor happened to touch.
         """
         paths = self._family_paths()
-        probe = self._written_probe(tmp_path)
 
         def warn(exc: OSError) -> None:
             raise AssertionError(f"the parent could not take the {held} lock: {exc}")
 
         with locks.hold([paths[held]], on_failure=warn):
-            report = run_child(probe, workspaces_root, str(paths[probed]))
+            report = run_child(self._PROBE, workspaces_root, str(paths[probed]))
 
         assert report.out == "ACQUIRED", (
             f"holding the {held} lock excluded the {probed} lock — two families have "
@@ -354,7 +341,7 @@ class TestTheFourFamiliesStayFour:
         )
 
     def test_the_probe_reports_blocked_on_the_very_lock_that_is_held(
-        self, workspaces_root: Path, workspace_tree: Path, tmp_path: Path
+        self, workspaces_root: Path, workspace_tree: Path
     ) -> None:
         """The positive control, and without it the parametrised spec is worthless.
 
@@ -365,13 +352,12 @@ class TestTheFourFamiliesStayFour:
         holds, must come back ``BLOCKED``.
         """
         paths = self._family_paths()
-        probe = self._written_probe(tmp_path)
 
         def warn(exc: OSError) -> None:
             raise AssertionError(f"the parent could not take the path lock: {exc}")
 
         with locks.hold([paths["path"]], on_failure=warn):
-            report = run_child(probe, workspaces_root, str(paths["path"]))
+            report = run_child(self._PROBE, workspaces_root, str(paths["path"]))
 
         assert report.out == "BLOCKED", report
 
@@ -522,7 +508,6 @@ class TestTheSpineTakesLocksInSortedOrder:
         assert seen != given
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
 class TestNoDescriptorSurvivesAFailedAcquisition:
     """AC 3 — every descriptor the helper opens is closed on every path.
 
@@ -535,23 +520,24 @@ class TestNoDescriptorSurvivesAFailedAcquisition:
     @staticmethod
     def _open_descriptors() -> int:
         """How many file descriptors this process currently holds."""
-        return len(os.listdir("/dev/fd"))
+        count = 0
+        for handle in range(_DESCRIPTOR_RANGE):
+            with contextlib.suppress(OSError):
+                os.fstat(handle)
+                count += 1
+        return count
 
     def test_a_partial_acquisition_closes_what_it_took(self, tmp_path: Path) -> None:
         """Two takeable locks and one that cannot be created, in sorted order."""
         takeable = [tmp_path / "a-first", tmp_path / "b-second"]
-        sealed_dir = tmp_path / "sealed"
-        sealed_dir.mkdir()
-        sealed_dir.chmod(0o500)
-        unreachable = sealed_dir / "c-third"
+        obstruction = tmp_path / "obstruction"
+        obstruction.touch()
+        unreachable = obstruction / "c-third"
 
         reported: list[OSError] = []
         before = self._open_descriptors()
-        try:
-            with locks.hold([*takeable, unreachable], on_failure=reported.append):
-                pass
-        finally:
-            sealed_dir.chmod(0o700)
+        with locks.hold([*takeable, unreachable], on_failure=reported.append):
+            pass
 
         assert reported, "the unreachable lock was taken, or its failure was swallowed"
         assert self._open_descriptors() == before
@@ -613,3 +599,42 @@ class TestNoDescriptorSurvivesAFailedAcquisition:
             "flock twice and this process blocked against its own hold"
         )
         assert during == [before + 1], during
+
+
+class TestAWaitStaysAWait:
+    """Contention is waited out without a limit; every other error is reported at once."""
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="flock has no time limit to outlast")
+    def test_a_waiter_outlasts_the_limit_of_lk_lock(
+        self, workspaces_root: Path, tmp_path: Path
+    ) -> None:
+        contended = tmp_path / "contended"
+        script = tmp_path / "waiter.py"
+        script.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from akgentic.tool.core.locks import hold\n"
+            "print('STARTED', flush=True)\n"
+            "with hold([Path(sys.argv[1])], on_failure=lambda exc: print('FAILED', exc)):\n"
+            "    print('ENTERED')\n",
+            encoding="utf-8",
+        )
+
+        with file_lock.raw_lock(contended):
+            child = start_child(script, workspaces_root, str(contended))
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "STARTED"
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(timeout=_PAST_LK_LOCK_S)
+
+        out, err = child.communicate(timeout=30)
+        assert out.split() == ["ENTERED"], err
+
+    def test_a_lock_file_that_cannot_be_opened_is_reported_at_once(self, tmp_path: Path) -> None:
+        """On Windows this is a ``PermissionError``, the errno contention also carries."""
+        reported: list[OSError] = []
+
+        assert _held_within_budget([tmp_path], reported.append, lambda: None), (
+            "opening the lock file was retried as if it were contention"
+        )
+        assert len(reported) == 1

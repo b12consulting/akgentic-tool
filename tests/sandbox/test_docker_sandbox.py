@@ -1057,6 +1057,7 @@ def test_exec_with_cwd_builds_correct_docker_command(mock_popen: MagicMock) -> N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=None,
         preexec_fn=None,
     )
@@ -1088,6 +1089,7 @@ def test_exec_without_cwd_uses_workspace_root(mock_popen: MagicMock) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=None,
         preexec_fn=None,
     )

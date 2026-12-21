@@ -235,7 +235,7 @@ class TestATornWriteLeavesThePreviousFile:
     **Since story 57-2 this no longer reaches the temp-then-replace path, and the
     change is silent rather than red.** Both specs provoke the failure by making
     ``yaml.dump`` raise, and ``_atomic_write`` now renders its YAML *before*
-    calling :func:`akgentic.tool.workspace.locks.atomic_write` — so the throw
+    calling :func:`akgentic.tool.core.locks.atomic_write` — so the throw
     happens before any temp file is created, and the ``*.tmp`` assertion below is
     satisfied by a path that never makes one. Measured: with the spine replaced by
     a straight ``target.write_text``, every spec in this class and in
@@ -294,7 +294,7 @@ class TestConcurrentPutsEndWithOneWholeFile:
 
     **Two threads in one interpreter cannot demonstrate the atomicity they need**,
     and that is measured rather than reasoned: with
-    :func:`akgentic.tool.workspace.locks.atomic_write` replaced by a straight
+    :func:`akgentic.tool.core.locks.atomic_write` replaced by a straight
     ``target.write_text``, this spec stays **green**. What it genuinely pins is the
     *absence of a lock* — that two fills neither deadlock nor raise — and that the
     surviving record comes from one writer rather than being blended.

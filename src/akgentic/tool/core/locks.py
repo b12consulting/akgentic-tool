@@ -1,20 +1,19 @@
-"""The one flock idiom every workspace capability stands on.
+"""The one file-lock idiom of this package, and the only module that knows the platform.
 
-Four capabilities take a cross-process ``flock`` under ``<meta>/locks/`` — the
+Four workspace capabilities take a cross-process lock under ``<meta>/locks/`` — the
 per-path write lock, the journal's commit lock, a document record's lock and the
-tree policy's. They contend on four **different** files and they stay four
-distinct families; what they share is *how* a hold is taken, and that is what
-lives here.
+tree policy's — and the ``local`` vector backend takes one per collection. They
+contend on **different** files and they stay distinct families; what they share is
+*how* a hold is taken, and that is what lives here.
 
 **This module imports nothing but the standard library**, and that is load-bearing
 rather than tidy. A capability importing another capability's constant — the
 retrieval capability reaching into ``write/gate.py`` for ``LOCKS_DIR_NAME`` — is a
 runtime edge between two peers, and is worse than the copy it replaces. A module
-that names only ``os``, ``fcntl``, ``pathlib`` and ``tempfile`` is importable by
-every capability exactly as :mod:`akgentic.tool.workspace.workspace` is, and
-creates no such edge. In particular it holds **no** ``yaml``: a caller that
-serialises renders its own bytes and hands them over, so no serialisation format
-reaches the spine.
+that names only the standard library is importable by every capability, and creates
+no such edge. In particular it holds **no** ``yaml``: a caller that serialises
+renders its own bytes and hands them over, so no serialisation format reaches the
+spine.
 
 **It holds no lock-file name and no prefix.** ``PATH_LOCK_PREFIX``,
 ``RECORD_LOCK_PREFIX``, ``JOURNAL_LOCK_FILENAME`` and ``POLICY_LOCK_NAME`` stay on
@@ -26,9 +25,11 @@ this module's purpose: **four idioms become one, four locks stay four.**
 from __future__ import annotations
 
 import contextlib
-import fcntl
+import errno
 import os
+import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
@@ -43,6 +44,38 @@ capability owns.
 LOCK_FILE_MODE = 0o600
 """Mode a lock file is created with — nothing outside the owner needs it."""
 
+if sys.platform == "win32":
+    import msvcrt
+
+    _RETRY_DELAY_S = 0.05
+
+    def _take(handle: int) -> None:
+        """Lock the first byte, waiting as long as it takes.
+
+        Not ``LK_LOCK``: it gives up after about ten seconds, and :func:`hold`
+        would read that as "cannot lock" and proceed unserialised.
+        """
+        while True:
+            try:
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EACCES:
+                    raise
+            time.sleep(_RETRY_DELAY_S)
+
+    def _release(handle: int) -> None:
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _take(handle: int) -> None:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def _release(handle: int) -> None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
 
 @contextlib.contextmanager
 def hold(
@@ -52,7 +85,7 @@ def hold(
 ) -> Iterator[None]:
     """Hold every lock in *lock_paths* exclusively for the duration of the block.
 
-    An exclusive ``flock`` on each lazily created file, unlocked and closed in
+    An exclusive lock on each lazily created file, unlocked and closed in
     ``finally``, and **never unlinked** — unlinking would let a second process
     create a fresh inode and take a hold that excludes nobody, which is the
     classic way a file lock stops locking.
@@ -60,7 +93,7 @@ def hold(
     **Acquired in sorted order, and that is what makes a deadlock impossible.**
     Two callers that both touch two files take them in the same order whatever
     order they were passed in, so neither can hold one while waiting for the
-    other's. Duplicates are taken once: a second ``LOCK_EX`` on a second
+    other's. Duplicates are taken once: a second lock on a second
     descriptor for one file blocks against the holder's own first hold, so
     de-duplicating is what stops a caller deadlocking against itself.
 
@@ -95,20 +128,20 @@ def hold(
         yield
     finally:
         for handle in reversed(handles):
-            # Suppressed around the unlock alone: a failing ``LOCK_UN`` must not
+            # Suppressed around the unlock alone: a failing release must not
             # skip the close and leak the descriptor, and closing releases the
             # hold regardless.
             with contextlib.suppress(OSError):
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                _release(handle)
             os.close(handle)
 
 
 def _open_lock(lock_path: Path) -> int:
-    """Create *lock_path* if absent, take its exclusive ``flock``, return the fd."""
+    """Create *lock_path* if absent, lock it exclusively, return the fd."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = os.open(lock_path, os.O_RDWR | os.O_CREAT, LOCK_FILE_MODE)
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        _take(handle)
     except BaseException:
         os.close(handle)
         raise
@@ -133,18 +166,16 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
 
     Args:
         target: The file to replace.
-        payload: Text, written as text; or bytes, written binary. A caller that
-            serialises renders its own payload first — no serialisation format
-            belongs in the spine.
+        payload: Bytes, or text to write as UTF-8 with no newline translation, so
+            the file is the same on every platform. A caller that serialises
+            renders its own payload first — no serialisation format belongs in the
+            spine.
     """
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
     fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
     try:
-        if isinstance(payload, bytes):
-            with os.fdopen(fd, "wb") as binary:
-                binary.write(payload)
-        else:
-            with os.fdopen(fd, "w") as text:
-                text.write(payload)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         Path(tmp).replace(target)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

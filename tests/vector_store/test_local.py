@@ -13,9 +13,10 @@ only against the two paths a cluster-less CI never runs.
 
 from __future__ import annotations
 
-import fcntl
 import json
-import os
+import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,12 +25,12 @@ import pytest
 
 pytest.importorskip("numpy", reason="the [vector_search] extra is not installed")
 
+from akgentic.tool.core.locks import LOCKS_DIR_NAME
 from akgentic.tool.vector_store import registry
 from akgentic.tool.vector_store.backends.local import (
     INDEX_DIR_NAME,
     INDEX_FILE,
     LOCK_FILE_PREFIX,
-    LOCKS_DIR_NAME,
     METADATA_KEY,
     VECTORS_KEY,
     LocalBackend,
@@ -45,6 +46,7 @@ from akgentic.tool.vector_store.protocol import (
 )
 from akgentic.tool.vector_store.registry import BackendContext
 from akgentic.tool.vector_store.vector import VectorEntry
+from tests import file_lock
 from tests.vector_store.test_inmemory import TestKeywordSearch as _InMemoryKeywordSearch
 
 if TYPE_CHECKING:
@@ -361,13 +363,13 @@ class TestAWriteIsAtomicAndLockGuarded:
         original_hold = LocalBackend._hold
         original_publish = LocalBackend._publish_locked
 
-        def _watched_hold(self: LocalBackend, collection: str, operation: int) -> Iterator[None]:
+        def _watched_hold(self: LocalBackend, collection: str) -> Iterator[None]:
             import contextlib
 
             @contextlib.contextmanager
             def _inner() -> Iterator[None]:
                 events.append("hold-enter")
-                with original_hold(self, collection, operation):
+                with original_hold(self, collection):
                     yield
                 events.append("hold-exit")
 
@@ -385,11 +387,11 @@ class TestAWriteIsAtomicAndLockGuarded:
         assert events == ["hold-enter", "publish", "hold-exit"]
 
     def test_a_second_process_cannot_publish_while_the_lock_is_held(self, tmp_path: Path) -> None:
-        """The exclusion is a ``flock``, and only a second **process** can prove it.
+        """The exclusion is a file lock, and only a second **process** can prove it.
 
         **This spec exists because the obvious one is inert.** Watching the hold
         enter and exit around the publish, or contending two threads, both stay
-        green with ``fcntl.flock`` deleted outright: the thread lock still
+        green with the file lock deleted outright: the thread lock still
         serialises everything inside one interpreter, and the context manager
         still enters and exits. A ``threading.Lock`` excludes nothing across a
         mount — which is the whole reason the file lock is there — so the
@@ -399,8 +401,6 @@ class TestAWriteIsAtomicAndLockGuarded:
         backend derives, and watches a child that has been started and has said so
         fail to publish until the hold is released.
         """
-        import subprocess
-        import sys
         import textwrap
         import time
 
@@ -433,30 +433,68 @@ class TestAWriteIsAtomicAndLockGuarded:
             encoding="utf-8",
         )
 
-        held = os.open(tmp_path / LOCKS_DIR_NAME / f"{LOCK_FILE_PREFIX}{SHARED}", os.O_RDWR)
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX)
+        with file_lock.raw_lock(tmp_path / LOCKS_DIR_NAME / f"{LOCK_FILE_PREFIX}{SHARED}"):
             child = subprocess.Popen(
                 [sys.executable, str(script)], stdout=subprocess.PIPE, text=True
             )
-            try:
-                assert child.stdout is not None
-                assert child.stdout.readline().strip() == "started"
-                deadline = time.monotonic() + 0.5
-                while time.monotonic() < deadline:
-                    assert (index_dir(tmp_path) / INDEX_FILE).stat().st_mtime_ns == before, (
-                        "the other process published while the lock was held"
-                    )
-                    time.sleep(0.02)
-            finally:
-                fcntl.flock(held, fcntl.LOCK_UN)
-        finally:
-            os.close(held)
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "started"
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                assert (index_dir(tmp_path) / INDEX_FILE).stat().st_mtime_ns == before, (
+                    "the other process published while the lock was held"
+                )
+                time.sleep(0.02)
 
         assert child.wait(timeout=30) == 0
         reader = backend_over(tmp_path, SHARED)
         found = {hit.ref_id for hit in reader.search(SHARED, [0.0, 1.0], 5, scope=SCOPE).hits}
         assert found == {"c1", "from-the-other-process"}
+
+    @pytest.mark.parametrize("method", ["search", "keyword_search"])
+    def test_a_search_excludes_another_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        """A second process probes the lock from inside the search's own critical section."""
+        reader = backend_over(tmp_path, SHARED)
+        lock_file = tmp_path / LOCKS_DIR_NAME / f"{LOCK_FILE_PREFIX}{SHARED}"
+        answers: list[str] = []
+
+        def _probe(self: LocalBackend, collection: str) -> None:
+            probe = [sys.executable, file_lock.__file__, str(lock_file)]
+            answers.append(subprocess.run(probe, capture_output=True, text=True).stdout.strip())
+
+        monkeypatch.setattr(LocalBackend, "_refresh_locked", _probe)
+        query: Any = [1.0, 0.0] if method == "search" else "body"
+        getattr(reader, method)(SHARED, query, 5, scope=SCOPE)
+
+        assert answers == ["BLOCKED"]
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda backend: backend.create_collection(SHARED, VectorStoreParam(dimension=2)),
+            lambda backend: backend.add(SHARED, [entry("c2")]),
+            lambda backend: backend.remove(SHARED, ["c1"], scope=SCOPE),
+            lambda backend: backend.search(SHARED, [1.0, 0.0], 5, scope=SCOPE),
+            lambda backend: backend.keyword_search(SHARED, "body", 5, scope=SCOPE),
+        ],
+        ids=["create_collection", "add", "remove", "search", "keyword_search"],
+    )
+    def test_a_lock_that_cannot_be_taken_raises_and_publishes_nothing(
+        self, tmp_path: Path, call: Callable[[LocalBackend], object]
+    ) -> None:
+        """A regular file where ``locks/`` belongs, so no lock file can be created."""
+        backend = backend_over(tmp_path, SHARED)
+        backend.add(SHARED, [entry("c1")])
+        before = (index_dir(tmp_path) / INDEX_FILE).read_bytes()
+        shutil.rmtree(tmp_path / LOCKS_DIR_NAME)
+        (tmp_path / LOCKS_DIR_NAME).touch()
+
+        with pytest.raises(OSError):
+            call(backend)
+
+        assert (index_dir(tmp_path) / INDEX_FILE).read_bytes() == before
 
     def test_two_processes_writing_at_once_lose_no_update(self, tmp_path: Path) -> None:
         """The hold spans read-modify-publish, and is **exclusive** — both, or updates vanish.
@@ -473,8 +511,6 @@ class TestAWriteIsAtomicAndLockGuarded:
         row lands; with the hold released early, or taken shared, two processes
         read the same version and the second publication overwrites the first.
         """
-        import subprocess
-        import sys
         import textwrap
 
         rounds = 40

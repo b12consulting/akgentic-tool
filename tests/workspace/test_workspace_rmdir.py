@@ -15,11 +15,11 @@ from pathlib import Path
 import pytest
 from pydantic_ai import Tool
 
+from akgentic.tool.core.locks import LOCKS_DIR_NAME
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.workspace import card as card_package
 from akgentic.tool.workspace.card import params as card_params
 from akgentic.tool.workspace.lock import LockTicket, mutation_busy
-from akgentic.tool.workspace.locks import LOCKS_DIR_NAME
 from akgentic.tool.workspace.tool import WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for
 from akgentic.tool.workspace.write.params import WorkspaceRmdir

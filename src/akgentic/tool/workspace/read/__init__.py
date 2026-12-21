@@ -447,7 +447,7 @@ def _render_glob(backend: Filesystem, pattern: str, path: str, max_results: int)
             reverse=True,
         )
         truncated = len(all_matches) > max_results
-        shown = [str(m.relative_to(backend.root)) for m in all_matches[:max_results]]
+        shown = [m.relative_to(backend.root).as_posix() for m in all_matches[:max_results]]
         if not shown:
             return "No files found."
         result = "\n".join(shown)
@@ -493,7 +493,8 @@ def _render_grep(
             return "No matches found."
 
         result_lines = [
-            f"{fpath.relative_to(backend.root)}:{lineno}: {line}" for fpath, lineno, line in matches
+            f"{fpath.relative_to(backend.root).as_posix()}:{lineno}: {line}"
+            for fpath, lineno, line in matches
         ]
         if truncated:
             result_lines.append(_GREP_TRUNCATED_NOTE.format(n=max_results))

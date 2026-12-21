@@ -18,14 +18,13 @@ replaced by two separate renames, so a crash between them publishes a matrix
 whose rows the metadata does not describe — and no ordering of the two removes
 that, it only chooses which half is stale.
 
-**Exclusion is a ``flock`` on ``<root>/locks/index-<collection>``, plus a
+**Exclusion is a file lock on ``<root>/locks/index-<collection>``, plus a
 ``threading.Lock`` in process.** The file lock is what two *processes* over one
 mount share — a ``threading.Lock`` excludes nothing across a mount, exactly as
 :class:`~akgentic.tool.workspace.lock.FileLockBackend` records for the exec
 marker — and the thread lock is what keeps two agent threads inside one process
-from interleaving a read-modify-publish cycle. Mutations take the file lock
-exclusively; a reload takes it shared, so a reader can never observe the window
-between the two ``os.replace`` calls.
+from interleaving a read-modify-publish cycle. Searches take the same exclusive
+hold as mutations, because Windows offers no shared one.
 
 **Coherence is by ``mtime``, and nothing here promises more.** Two teams on one
 tree hold two matrices over one directory: each sees the other's write on its
@@ -44,8 +43,6 @@ Its :class:`~akgentic.tool.vector_store.registry.BackendSpec` therefore declares
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import io
 import json
 import logging
@@ -56,6 +53,7 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.vector_store.backends.inmemory import _entry_matches, _keyword_hits
 from akgentic.tool.vector_store.protocol import (
     CollectionStatus,
@@ -76,7 +74,7 @@ from akgentic.tool.vector_store.vector import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
     import numpy as np
     from numpy.typing import NDArray
@@ -85,9 +83,6 @@ logger = logging.getLogger(__name__)
 
 INDEX_DIR_NAME = "index"
 """The directory under ``<root>`` holding one subdirectory per collection."""
-
-LOCKS_DIR_NAME = "locks"
-"""The directory under ``<root>`` holding one lock file per collection."""
 
 LOCK_FILE_PREFIX = "index-"
 """What a collection's lock file is named, before the collection's own name."""
@@ -174,7 +169,7 @@ class LocalBackend:
             config: Collection configuration, stored beside the rows so a later
                 instance can read back what this collection was created with.
         """
-        with self._lock, self._hold(name, fcntl.LOCK_EX):
+        with self._lock, self._hold(name):
             self._configs[name] = config
             if self._load_locked(name):
                 return
@@ -216,7 +211,7 @@ class LocalBackend:
         """
         for entry in entries:
             check_scope(entry.scope)
-        with self._lock, self._hold(collection, fcntl.LOCK_EX):
+        with self._lock, self._hold(collection):
             self._refresh_locked(collection)
             index = self._get_index(collection)
             incoming = {
@@ -292,7 +287,7 @@ class LocalBackend:
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
         check_scope(scope)
-        with self._lock, self._hold(collection, fcntl.LOCK_EX):
+        with self._lock, self._hold(collection):
             self._refresh_locked(collection)
             index = self._get_index(collection)
             if scope is None and path_prefix is None:
@@ -342,7 +337,7 @@ class LocalBackend:
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
         check_scope(scope)
-        with self._lock, self._hold(collection, fcntl.LOCK_SH):
+        with self._lock, self._hold(collection):
             self._refresh_locked(collection)
             index = self._get_index(collection)
             scoped = scope is not None or path_prefix is not None
@@ -367,8 +362,8 @@ class LocalBackend:
     ) -> SearchResult:
         """Search a collection for entries whose text carries a query term.
 
-        Takes exactly the hold :meth:`search` takes — the thread lock, a shared
-        ``flock`` and a reload when the stamp has moved — so a keyword query sees
+        Takes exactly the hold :meth:`search` takes — the thread lock, the file
+        lock and a reload when the stamp has moved — so a keyword query sees
         another instance's write exactly when a similarity query would. The rule
         is the in-memory backend's, reused rather than restated: a
         case-insensitive substring test per term, through the predicate
@@ -391,7 +386,7 @@ class LocalBackend:
         check_path_prefix(path_prefix)
         check_shared_scope(collection, scope)
         check_scope(scope)
-        with self._lock, self._hold(collection, fcntl.LOCK_SH):
+        with self._lock, self._hold(collection):
             self._refresh_locked(collection)
             index = self._get_index(collection)
             hits = _keyword_hits(index, query, top_k, scope, path_prefix)
@@ -405,36 +400,21 @@ class LocalBackend:
         """The lock file *collection*'s writers contend on."""
         return self._root / LOCKS_DIR_NAME / f"{LOCK_FILE_PREFIX}{collection}"
 
-    @contextlib.contextmanager
-    def _hold(self, collection: str, operation: int) -> Iterator[None]:
-        """Hold *collection*'s ``flock`` for the duration of the block.
+    def _hold(self, collection: str) -> AbstractContextManager[None]:
+        """Hold *collection*'s file lock exclusively for the duration of the block.
 
-        *operation* is ``fcntl.LOCK_EX`` for a mutation and ``fcntl.LOCK_SH`` for
-        a reload — one generator rather than two, because the only difference
-        between a writer's hold and a reader's is that constant.
+        **A lock that cannot be taken raises**, where the workspace families
+        degrade: an unserialised publish could lose another process's rows.
 
-        **Taken at the five public methods and nowhere below them, deliberately.**
-        A ``flock`` belongs to the open file description, not to the process, so a
-        nested ``_hold`` on a second descriptor would block against this process's
-        own exclusive hold and deadlock a single-threaded caller. The private
-        helpers therefore assume a hold and never take one.
-
-        The lock file is created lazily and **never unlinked**: unlinking it would
-        let a second process create a fresh inode and take a hold that excludes
-        nobody, which is the classic way a file lock stops locking. It is an
-        empty file whose only content is its identity.
+        **Taken at the five public methods and nowhere below them.** A nested hold
+        would block against this process's own and deadlock. The private helpers
+        assume a hold and never take one.
         """
-        path = self._lock_file(collection)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(handle, operation)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-        finally:
-            os.close(handle)
+
+        def refuse(exc: OSError) -> None:
+            raise exc
+
+        return hold([self._lock_file(collection)], on_failure=refuse)
 
     # ------------------------------------------------------------------
     # Persistence — the stamp, the load, the publish
@@ -500,7 +480,9 @@ class LocalBackend:
             return False
         stored = self._collection_dir(collection) / INDEX_FILE
         try:
-            with np.load(stored, allow_pickle=False) as archive:
+            # Opened here because ``np.load`` leaks its own handle on a damaged archive, and
+            # Windows then refuses to replace the file.
+            with stored.open("rb") as file, np.load(file, allow_pickle=False) as archive:
                 matrix = archive[VECTORS_KEY]
                 payload = json.loads(bytes(archive[METADATA_KEY]).decode("utf-8"))
             index = VectorIndex()
@@ -594,16 +576,9 @@ def _metadata_of(entry: VectorEntry) -> dict[str, Any]:
 def _atomic_write(target: Path, payload: bytes) -> None:
     """Write *payload* to a temp file beside *target*, then replace it in one step.
 
-    The same shape ``akgentic.tool.workspace.locks.atomic_write`` has — **a copy
-    rather than an import, because that lives in the workspace package and this
-    one may not import it.** The edge runs one way: ``workspace`` imports this
-    package, and nothing here may import ``workspace`` back.
-
-    It would not collapse onto that helper even if the import were allowed. This
-    one writes **bytes** and ``fsync``s them, because what it replaces is a vector
-    index whose loss is not recoverable from anything else on disk; the workspace
-    helper writes text without one. Folding them together would need a parameter
-    per difference, for one caller each.
+    The same shape :func:`akgentic.tool.core.locks.atomic_write` has, plus an
+    ``fsync``: what this replaces is a vector index whose loss is not recoverable
+    from anything else on disk.
 
     The temp file is created **in the destination directory** so the replace is a
     same-filesystem rename, which is what makes it atomic; any ``BaseException``
