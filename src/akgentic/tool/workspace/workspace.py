@@ -282,10 +282,14 @@ class Filesystem:
                 but it lets a caller tell an escaping path apart from an
                 OS-level denial on a path that is perfectly legal.
         """
-        resolved = (self._root / path).resolve()
-        if not self.contains(resolved):
-            raise PathEscapeError(f"Path '{path}' escapes workspace root")
-        return resolved
+        candidate = self._root / path
+        # Twice: on Windows, a directory another writer creates during ``resolve`` makes it
+        # answer in the ``\\?\`` form, which never compares as inside the root.
+        for _ in range(2):
+            resolved = candidate.resolve()
+            if self.contains(resolved):
+                return resolved
+        raise PathEscapeError(f"Path '{path}' escapes workspace root")
 
     def _resolve_file(self, path: str) -> Path:
         """:meth:`resolve_path` for a file, refusing what cannot be one.

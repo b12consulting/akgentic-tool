@@ -116,6 +116,34 @@ class TestValidatePath:
         with pytest.raises(PermissionError, match="escapes workspace root"):
             fs.resolve_path("/etc/passwd")
 
+    def test_a_symlink_out_of_the_tree_raises(self, tmp_path: Path) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (fs.root / "link").symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(PathEscapeError):
+            fs.resolve_path("link/secret.txt")
+
+    def test_a_first_answer_outside_the_root_is_asked_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What Windows answers when another writer creates the directory meanwhile."""
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        candidate = fs.root / "new" / "a.txt"
+        first_answers = [tmp_path / "elsewhere" / "a.txt"]
+        real_resolve = Path.resolve
+
+        def racing(self: Path, strict: bool = False) -> Path:
+            if self == candidate and first_answers:
+                return first_answers.pop()
+            return real_resolve(self, strict)
+
+        monkeypatch.setattr(Path, "resolve", racing)
+
+        assert fs.resolve_path("new/a.txt") == candidate
+        assert not first_answers
+
 
 # ---------------------------------------------------------------------------
 # Filesystem.read
