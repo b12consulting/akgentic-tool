@@ -12,13 +12,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from akgentic.tool.core import locks
 from akgentic.tool.workspace.workspace import (
     FileEntry,
     Filesystem,
+    PathEscapeError,
     Workspace,
     WriteEntry,
     get_workspace,
 )
+from tests.workspace.conftest import refuse_first_read
 
 # ---------------------------------------------------------------------------
 # FileEntry model
@@ -135,6 +138,31 @@ class TestFilesystemRead:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         with pytest.raises(PermissionError):
             fs.read("../../etc/passwd")
+
+    @pytest.mark.parametrize("method", ["read", "read_bytes"])
+    def test_a_read_refused_once_is_answered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("a.txt", b"whole")
+        refused = refuse_first_read(monkeypatch, "read_bytes")
+
+        assert getattr(fs, method)("a.txt") == b"whole"
+        assert refused
+
+    @pytest.mark.parametrize("method", ["read", "read_bytes"])
+    def test_an_escaping_path_is_not_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        monkeypatch.setattr(locks, "sys", MagicMock(platform="win32"))
+        clock = MagicMock()
+        monkeypatch.setattr(locks, "time", clock)
+
+        with pytest.raises(PathEscapeError):
+            getattr(fs, method)("../../etc/passwd")
+
+        clock.sleep.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

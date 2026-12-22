@@ -710,10 +710,11 @@ class YamlDocumentStore:
         """Parse one record file, or answer ``None`` and leave it where it is.
 
         Always the disk, never the summary map: this is the read every write
-        decides on.
+        decides on. So a read that Windows refuses during a replace is retried: taken
+        for a miss, it would make the next write drop the index row.
         """
         try:
-            raw = file.read_text(encoding="utf-8")
+            raw = locks.retry_while_open(lambda: file.read_text(encoding="utf-8"))
         except OSError:
             return None
         return _parse_record(raw, file)

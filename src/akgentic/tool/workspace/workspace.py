@@ -312,7 +312,9 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        return self._resolve_file(path).read_bytes()
+        # Resolved before the call: an escaping path is a PermissionError too, and is
+        # refused at once.
+        return retry_while_open(self._resolve_file(path).read_bytes)
 
     def read_bytes(self, path: str) -> bytes:
         """Return the raw bytes of *path* with no decoding or pagination.
@@ -321,7 +323,7 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        return self._resolve_file(path).read_bytes()
+        return self.read(path)
 
     def write(self, path: str, data: bytes) -> None:
         """Atomically write *data* to *path*, creating missing parent directories.

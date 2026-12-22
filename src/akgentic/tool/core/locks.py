@@ -149,20 +149,20 @@ def _open_lock(lock_path: Path) -> int:
     return handle
 
 
-def retry_while_open(operation: Callable[[], object]) -> None:
-    """Run *operation*, a replace or a delete that a reader's open file may refuse on Windows.
+def retry_while_open[T](operation: Callable[[], T]) -> T:
+    """Return what *operation* returns, retrying it while Windows refuses a file in use.
 
-    It is retried there for about a second, then the original error is raised. POSIX
-    never refuses, so it runs once.
+    Windows refuses a replace or a delete while a reader has the file open, and a read
+    that meets a replace. *operation* is retried there for about a second, then the
+    original error is raised. POSIX never refuses, so it runs once.
     """
     if sys.platform == "win32":
         for _ in range(100):
             try:
-                operation()
-                return
+                return operation()
             except PermissionError:
                 time.sleep(0.01)
-    operation()
+    return operation()
 
 
 def atomic_write(target: Path, payload: str | bytes) -> None:
