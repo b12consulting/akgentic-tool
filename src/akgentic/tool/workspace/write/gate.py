@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.edit import (
     EditItem,
     EditMatcher,
@@ -66,7 +67,6 @@ from akgentic.tool.workspace.edit import (
     write_and_diff,
 )
 from akgentic.tool.workspace.lock import LockBackend, mutation_busy
-from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.models import (
     MAX_REJECTION_DIFF_LINES,
     OUT_OF_BAND_AUTHOR,
@@ -501,7 +501,7 @@ class CardGate:
     def _hold(self, paths: Sequence[str]) -> Iterator[None]:
         """Hold every path's lock for the duration of the block.
 
-        The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s — the
+        The hold itself is :func:`akgentic.tool.core.locks.hold`'s — the
         ``flock`` under ``<meta>/locks/``, the sorted acquisition order that
         makes a deadlock impossible, and the never-unlink rule are argued there.
         What stays here is **which** files this family contends on:

@@ -294,7 +294,10 @@ class DockerBackend(ProcessBackend):
         if os.environ.get("AKGENTIC_SANDBOX_IMAGE"):
             return
         check = subprocess.run(
-            ["docker", "images", "-q", SANDBOX_IMAGE], capture_output=True, text=True
+            ["docker", "images", "-q", SANDBOX_IMAGE],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
         if check.stdout.strip():
             return
@@ -327,6 +330,7 @@ class DockerBackend(ProcessBackend):
                     ["docker", "build", "-t", SANDBOX_IMAGE, tmpdir],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     timeout=SANDBOX_IMAGE_BUILD_TIMEOUT_S,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -413,6 +417,7 @@ class DockerBackend(ProcessBackend):
             self._run_argv(container_name, workspace_path, volume),
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -513,6 +518,7 @@ class DockerBackend(ProcessBackend):
                 ["docker", "rm", "-f", container_name],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=DOCKER_RM_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:

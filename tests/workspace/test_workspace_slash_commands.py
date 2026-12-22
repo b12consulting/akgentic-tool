@@ -26,7 +26,7 @@ from akgentic.tool.sandbox.backend import ALLOWED_COMMANDS
 from akgentic.tool.workspace.actor import WorkspaceActor, workspace_actor_name
 from akgentic.tool.workspace.card import WorkspaceTool as CardWorkspaceTool
 from akgentic.tool.workspace.lock import LockTicket, exec_busy, mutation_busy
-from akgentic.tool.workspace.locks import LOCKS_DIR_NAME
+from akgentic.tool.core.locks import LOCKS_DIR_NAME
 from akgentic.tool.workspace.read.params import WorkspaceList, WorkspaceRead
 from akgentic.tool.workspace.tool import WorkspaceExec, WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for

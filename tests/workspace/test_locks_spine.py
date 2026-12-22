@@ -1,7 +1,7 @@
 """The spine every lock family stands on, and the four families it must not merge.
 
 Story 57-2 collapsed four spellings of one ``flock`` idiom onto
-:mod:`akgentic.tool.workspace.locks`. The danger in that move is not that the
+:mod:`akgentic.tool.core.locks`. The danger in that move is not that the
 helper is wrong — the existing cross-process specs in ``test_gate_locks.py``,
 ``test_record_lock.py`` and ``test_tree_policy.py`` would catch a broken hold, and
 they pass untouched. The danger is that **four idioms collapse into four locks**:
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from akgentic.tool.workspace import locks
+from akgentic.tool.core import locks
 from akgentic.tool.workspace.documents.store import YamlDocumentStore
 from akgentic.tool.workspace.journal import JOURNAL_LOCK_FILENAME, GitJournal
 from akgentic.tool.workspace.rag import POLICY_LOCK_NAME, _policy_hold
@@ -164,7 +164,7 @@ class TestEachFamilyKeepsItsOwnDegradationSentence:
     silently replaces four diagnostics with one that names no capability.
 
     The logger name is asserted alongside the sentence: a helper that logged all
-    four sentences itself, through ``akgentic.tool.workspace.locks``, would
+    four sentences itself, through ``akgentic.tool.core.locks``, would
     satisfy a fragment-only assertion while losing exactly what makes the warning
     useful in a log.
     """
@@ -447,12 +447,7 @@ class TestTheSpineAtomicWriteLeavesNoPartialFile:
         assert list(tmp_path.glob("*.tmp")) == []
 
     def test_bytes_and_text_land_identically(self, tmp_path: Path) -> None:
-        """Both callers hand over text; the vector store's copy writes bytes.
-
-        The spine takes either, and the two must not diverge — that equivalence is
-        what would let the third copy fold in later if an ADR ever decides it
-        should.
-        """
+        """The workspace callers hand over text and the vector store bytes."""
         as_text = tmp_path / "text.yaml"
         as_bytes = tmp_path / "bytes.yaml"
 
@@ -460,6 +455,27 @@ class TestTheSpineAtomicWriteLeavesNoPartialFile:
         locks.atomic_write(as_bytes, b"policy: strict\n")
 
         assert as_text.read_bytes() == as_bytes.read_bytes()
+
+    def test_the_bytes_are_synced_before_the_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, Path.replace
+
+        def _fsync(handle: int) -> None:
+            events.append("fsync")
+            real_fsync(handle)
+
+        def _replace(self: Path, target: Path) -> Path:
+            events.append("replace")
+            return real_replace(self, target)
+
+        monkeypatch.setattr(os, "fsync", _fsync)
+        monkeypatch.setattr(Path, "replace", _replace)
+
+        locks.atomic_write(tmp_path / "record.yaml", "next\n")
+
+        assert events == ["fsync", "replace"]
 
 
 class TestTheSpineTakesLocksInSortedOrder:

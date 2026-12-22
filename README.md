@@ -1704,6 +1704,7 @@ src/akgentic/tool/
     │   commands.py           # CommandRegistry
     │   context_update.py     # ContextUpdater — one Context update block per turn
     │   factory.py            # ToolFactory
+    │   locks.py              # hold, atomic_write — the one file lock and the one safe write
     │   event.py              # ToolStateEvent, CommandArg, CommandDescriptor,
     │   │                     #   CommandsAnnouncedEvent — package-global contracts
     │   observer.py           # ToolObserver, ActorToolObserver — the global observers;

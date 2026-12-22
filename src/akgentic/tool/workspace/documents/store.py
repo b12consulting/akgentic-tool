@@ -35,7 +35,7 @@ run can reach one.
 :meth:`~akgentic.tool.workspace.workspace.Filesystem._stage` is **not** reusable
 for the write and that is not an oversight: it is root-confined by design and
 therefore cannot reach ``<meta>``. The write goes through
-:func:`~akgentic.tool.workspace.locks.atomic_write` instead, which every
+:func:`~akgentic.tool.core.locks.atomic_write` instead, which every
 capability that replaces a file under ``<meta>`` shares.
 
 **Half of "there is no lock, and none is to be added" survives; half of it was
@@ -84,7 +84,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from akgentic.core.utils.serializer import SerializableBaseModel
-from akgentic.tool.workspace import locks
+from akgentic.tool.core import locks
 from akgentic.tool.workspace.documents.models import (
     DocumentExtract,
     ExtractSummary,
@@ -430,7 +430,7 @@ def _summary_of(tree: _TreeSummaries, file: Path) -> DocumentSummary | None:
     remembered = tree.files.get(file)
     if remembered is not None and remembered.signature == _signature(file.stat()):
         return remembered.summary
-    with file.open() as handle:
+    with file.open(encoding="utf-8") as handle:
         signature = _signature(os.fstat(handle.fileno()))
         raw = handle.read()
     entry = _parse_record(raw, file)
@@ -639,7 +639,7 @@ class YamlDocumentStore:
     def hold(self, tree_key: str, path: str) -> Iterator[None]:
         """Take *path*'s record lock exclusively, and release it whatever happens.
 
-        The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s. What
+        The hold itself is :func:`akgentic.tool.core.locks.hold`'s. What
         stays here is the file this family contends on — :meth:`_lock_file`
         composes :data:`RECORD_LOCK_PREFIX` with a digest of the path, one lock
         file per record.
@@ -713,7 +713,7 @@ class YamlDocumentStore:
         decides on.
         """
         try:
-            raw = file.read_text()
+            raw = file.read_text(encoding="utf-8")
         except OSError:
             return None
         return _parse_record(raw, file)
@@ -722,7 +722,7 @@ class YamlDocumentStore:
     def _atomic_write(target: Path, entry: DocumentEntry) -> None:
         """Dump *entry* to a temp file beside *target*, then replace it in one step.
 
-        The replace is :func:`akgentic.tool.workspace.locks.atomic_write`'s; what
+        The replace is :func:`akgentic.tool.core.locks.atomic_write`'s; what
         stays here is the **rendering**. The spine takes text and knows nothing
         about YAML, so the entry becomes a string first — ``yaml.dump`` with no
         stream returns exactly the bytes it would otherwise have written to one.

@@ -1,17 +1,17 @@
-"""The one flock idiom every workspace capability stands on.
+"""The one ``flock`` idiom of this package.
 
-Four capabilities take a cross-process ``flock`` under ``<meta>/locks/`` — the
-per-path write lock, the journal's commit lock, a document record's lock and the
-tree policy's. They contend on four **different** files and they stay four
-distinct families; what they share is *how* a hold is taken, and that is what
-lives here.
+Four workspace capabilities take a cross-process ``flock`` under ``<meta>/locks/`` —
+the per-path write lock, the journal's commit lock, a document record's lock and the
+tree policy's — and the ``local`` vector backend takes one per collection. They
+contend on **different** files and they stay distinct families; what they share is
+*how* a hold is taken, and that is what lives here.
 
 **This module imports nothing but the standard library**, and that is load-bearing
 rather than tidy. A capability importing another capability's constant — the
 retrieval capability reaching into ``write/gate.py`` for ``LOCKS_DIR_NAME`` — is a
 runtime edge between two peers, and is worse than the copy it replaces. A module
 that names only ``os``, ``fcntl``, ``pathlib`` and ``tempfile`` is importable by
-every capability exactly as :mod:`akgentic.tool.workspace.workspace` is, and
+every capability, and by ``vector_store``, which may not import ``workspace``; it
 creates no such edge. In particular it holds **no** ``yaml``: a caller that
 serialises renders its own bytes and hands them over, so no serialisation format
 reaches the spine.
@@ -72,7 +72,8 @@ def hold(
     before the lock existed at all. The caller supplies the reporting because the
     four families degrade into four different operator sentences, under four
     logger names; one generic sentence from here would destroy four diagnostics
-    to save four lines.
+    to save four lines. A caller that must not run unserialised passes an
+    *on_failure* that raises: the block is then never entered.
 
     Every descriptor this opens is closed on every path, including a partial
     acquisition that failed part-way through the sequence.
@@ -121,30 +122,29 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
     The temp file is created **in the destination directory** so the replace is a
     same-filesystem rename, which is what makes it atomic: a reader concurrent
     with the replacement sees either the whole previous file or the whole new
-    one, never a prefix of either. Any ``BaseException`` — a full disk, a
-    ``KeyboardInterrupt`` between the two — unlinks the temp file before
-    re-raising, so a failed write leaves the previous file intact and no debris
-    behind.
+    one, never a prefix of either. The bytes reach the disk before the rename, so
+    a power loss cannot leave an empty file in place of the old one. Any
+    ``BaseException`` — a full disk, a ``KeyboardInterrupt`` between the two —
+    unlinks the temp file before re-raising, so a failed write leaves the previous
+    file intact and no debris behind.
 
     **This does not create *target*'s parent**, because its callers disagree
-    about that and were right to: one mkdirs at its own call site well before it
-    writes, the other has nowhere else to do it. Adding the mkdir here would make
-    one of them do it twice and hide where the directory comes from.
+    about that and were right to: some mkdir at their own call site well before they
+    write, others have nowhere else to do it. Adding the mkdir here would make some
+    of them do it twice and hide where the directory comes from.
 
     Args:
         target: The file to replace.
-        payload: Text, written as text; or bytes, written binary. A caller that
-            serialises renders its own payload first — no serialisation format
-            belongs in the spine.
+        payload: Bytes, or text to write as UTF-8. A caller that serialises renders
+            its own payload first — no serialisation format belongs in the spine.
     """
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
     fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
     try:
-        if isinstance(payload, bytes):
-            with os.fdopen(fd, "wb") as binary:
-                binary.write(payload)
-        else:
-            with os.fdopen(fd, "w") as text:
-                text.write(payload)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         Path(tmp).replace(target)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
