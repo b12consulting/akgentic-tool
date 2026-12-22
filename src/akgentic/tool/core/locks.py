@@ -1,4 +1,4 @@
-"""The one file-lock idiom of this package, and the only module that knows the platform.
+"""The one file-lock idiom of this package, and the only module that knows how a file is locked.
 
 Four workspace capabilities take a cross-process lock under ``<meta>/locks/`` — the
 per-path write lock, the journal's commit lock, a document record's lock and the
@@ -178,9 +178,9 @@ def atomic_write(target: Path, payload: str | bytes) -> None:
     file intact and no debris behind.
 
     **This does not create *target*'s parent**, because its callers disagree
-    about that and were right to: one mkdirs at its own call site well before it
-    writes, the other has nowhere else to do it. Adding the mkdir here would make
-    one of them do it twice and hide where the directory comes from.
+    about that and were right to: some mkdir at their own call site well before they
+    write, others have nowhere else to do it. Adding the mkdir here would make some
+    of them do it twice and hide where the directory comes from.
 
     Args:
         target: The file to replace.

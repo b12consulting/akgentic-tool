@@ -462,9 +462,9 @@ def _write_tree_policy(target: Path, policy: TreePolicy) -> None:
 
     **The ``mkdir`` is this caller's, not the spine's.** A first bind publishes a
     policy into a ``<meta>`` that may not exist yet, whereas the document store
-    creates its directory at its own call site long before it writes. Two callers
-    that disagreed about the ``mkdir`` still disagree; putting it in the spine
-    would make one of them do it twice and hide where the directory comes from.
+    creates its directory at its own call site long before it writes. Its callers
+    disagree about the ``mkdir``; putting it in the spine would make some of them do
+    it twice and hide where the directory comes from.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(target, yaml.dump(policy.model_dump(mode="json"), default_flow_style=False))

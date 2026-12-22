@@ -135,8 +135,8 @@ kind as well as the leaf. A fixed name would collapse them onto one actor owning
 sandbox backend needs no name of its own: it is held by the workspace actor whose tree it serves.
 
 **Two teams of the same principal sharing one `workspace_id` reach one tree and two actors**, one
-per team — and their writes are still ordered, because the ordering is on the **tree**: an
-`fcntl.flock` held on the path for the whole check-and-write, and an `O_EXCL` marker for the whole of
+per team — and their writes are still ordered, because the ordering is on the **tree**: a
+file lock held on the path for the whole check-and-write, and an `O_EXCL` marker for the whole of
 a run. That holds across two *processes* as well, which a mailbox never did. The first bind of a team
 fixes that team's actor's configuration. Two teams of **different** principals do not share a tree
 unless the card asks: `notes` resolves under each owner's own scope, `alice/_id/notes` and

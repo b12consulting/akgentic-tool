@@ -310,6 +310,8 @@ class Filesystem:
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
         # Resolved before the call: an escaping path is a PermissionError too, and is
@@ -321,6 +323,8 @@ class Filesystem:
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
         return self.read(path)
@@ -354,6 +358,8 @@ class Filesystem:
         concurrent readers on one machine, not durability across a crash.
 
         Raises:
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
         staged, resolved = self._stage(path, data)
@@ -391,6 +397,8 @@ class Filesystem:
             entries: The files to publish, in order.  An empty list is a no-op.
 
         Raises:
+            IsADirectoryError: if any entry's path is a directory.
+            NotADirectoryError: if a parent of any entry's path is a file.
             PermissionError: if any entry's path escapes the workspace root.
             OSError: whatever staging or publishing raised.
         """
@@ -459,6 +467,8 @@ class Filesystem:
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
         retry_while_open(self._resolve_file(path).unlink)

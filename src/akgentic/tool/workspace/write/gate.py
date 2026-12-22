@@ -5,7 +5,7 @@ only after the live file still matches what this agent observed (ADR-036 §3).
 The check and the write are one *locked region* — returning a verdict and letting
 the caller write would reopen the window the gate exists to close.
 
-**What closes that window is an ``fcntl.flock`` on a file, not a mailbox**
+**What closes that window is a file lock, not a mailbox**
 (ADR-051 Decision 3). An actor's mailbox serialises one process; two workers over
 one mounted tree run two actors that cannot see each other, and the file lock is
 exclusive exactly where the mailbox is not. It follows that **no single-process
