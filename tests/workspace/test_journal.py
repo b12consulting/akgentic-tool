@@ -1258,7 +1258,7 @@ class TestIdentity:
 
 def _git_command(cmd: Any) -> bool:
     """Whether an argv is one of ours, so a stand-in leaves ``rg`` and friends alone."""
-    return bool(cmd) and str(cmd[0]).endswith("git")
+    return bool(cmd) and Path(str(cmd[0])).stem == "git"  # ``git.EXE`` on Windows
 
 
 class TestNoJournalFailureFailsAMutation:

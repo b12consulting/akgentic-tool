@@ -21,7 +21,6 @@ prove a filter or a file name would be ceremony.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
 import pytest
@@ -47,11 +46,12 @@ from akgentic.tool.workspace.rag.params import (
 from akgentic.tool.workspace.tool import WorkspaceTool
 from akgentic.tool.workspace.workspace import Filesystem, meta_dir_for
 from tests.workspace.conftest import (
-    CHILD_TIMEOUT_S,
     WORKSPACE_NAME,
     WORKSPACE_PATH,
     FakeActorToolObserver,
     FakeOrchestratorProxy,
+    finish_child,
+    refuse_first_read,
     run_child,
     start_child,
     write_script,
@@ -661,6 +661,17 @@ class TestAPolicyThatDoesNotParseRefusesTheBind:
         the three specs above pass while breaking every first bind there is."""
         assert read_tree_policy(WORKSPACE_PATH, "WorkspaceTool") is None
 
+    def test_a_read_refused_once_is_answered(
+        self, workspace_tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._corrupt("max_documents: 7\n")
+        refused = refuse_first_read(monkeypatch, "read_text")
+
+        policy = policy_on_disk()
+
+        assert refused
+        assert policy == TreePolicy(max_documents=7)
+
     def test_a_non_utf8_file_meets_the_same_refusal(
         self, orchestrator_proxy: FakeOrchestratorProxy, workspace_tree: Path
     ) -> None:
@@ -703,9 +714,9 @@ class TestTwoProcessesPublishingAtOnce:
         meta.mkdir(parents=True, exist_ok=True)
         script = write_script(tmp_path, "policy_racer.py", body)
         children = [start_child(script, workspaces_root, tag, str(meta)) for tag in ("a", "b")]
-        reports = [(c.wait(CHILD_TIMEOUT_S), *c.communicate()) for c in children]
-        assert [code for code, _out, _err in reports] == [0, 0], reports
-        return [out.strip() for _code, out, _err in reports]
+        reports = [finish_child(child) for child in children]
+        assert [report.code for report in reports] == [0, 0], reports
+        return [report.out for report in reports]
 
     def test_two_disagreeing_binds_produce_one_policy_and_one_refusal(
         self, workspaces_root: Path, workspace_tree: Path, tmp_path: Path
@@ -756,7 +767,6 @@ class TestTwoProcessesPublishingAtOnce:
         assert [line for line in messages if line.startswith("BOUND")] == messages, messages
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
 class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     """``CardGate._hold``'s stated choice, copied rather than re-decided.
 
@@ -766,20 +776,16 @@ class TestALockThatCannotBeTakenDegradesRatherThanRaising:
     on the tree.
     """
 
-    def test_a_bind_still_lands_when_the_locks_directory_is_unwritable(
+    def test_a_bind_still_lands_when_the_lock_file_cannot_be_opened(
         self,
         orchestrator_proxy: FakeOrchestratorProxy,
         workspace_tree: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        meta = meta_dir_for(WORKSPACE_PATH)
-        (meta / LOCKS_DIR_NAME).mkdir(parents=True, exist_ok=True)
-        (meta / LOCKS_DIR_NAME).chmod(0o500)
-        try:
-            with caplog.at_level("WARNING"):
-                bind(orchestrator_proxy, workspace_rag_index=True)
-        finally:
-            (meta / LOCKS_DIR_NAME).chmod(0o700)
+        (meta_dir_for(WORKSPACE_PATH) / LOCKS_DIR_NAME / POLICY_LOCK_NAME).mkdir(parents=True)
+
+        with caplog.at_level("WARNING"):
+            bind(orchestrator_proxy, workspace_rag_index=True)
 
         assert any("publishing unserialised" in record.message for record in caplog.records)
         assert policy_on_disk() is not None

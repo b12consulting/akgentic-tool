@@ -12,7 +12,7 @@ parent.
 read, and 29-3 made it decide; since story 52-5 the gate, the six mutation bodies
 and the observation map are all **card-side**, in
 :mod:`akgentic.tool.workspace.write.gate`. The lock that makes a check and a
-write one unit is an ``fcntl.flock`` on the path — a lock on the *tree*, which is
+write one unit is a file lock on the path — a lock on the *tree*, which is
 what two workers over one mounted volume share, where a mailbox is only what one
 process has. Reads do not come here either: a read runs on the calling agent's
 own thread against its own ``Filesystem``, and records what it saw in the card's
@@ -30,7 +30,7 @@ Its card creates it through ``getChildrenOrCreate``, so it belongs to exactly on
 team and that team's teardown is the only thing that stops it. Two teams over one
 tree therefore get two actors, which is correct rather than a regression: the
 exec hold is a lock file, the document records are files under ``<meta>``, and the
-write gate is an ``fcntl.flock`` — every shared thing is on the tree, where the
+write gate is a file lock — every shared thing is on the tree, where the
 filesystem serialises it across processes as well as teams. What is left here is
 **dispatch** over per-process resources: the sandbox backend and its worker
 thread, the document reader, and the RAG indexing pipeline whose ``IndexWorker``

@@ -6,18 +6,22 @@ import os
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
+from akgentic.tool.core import locks
 from akgentic.tool.workspace.workspace import (
     FileEntry,
     Filesystem,
+    PathEscapeError,
     Workspace,
     WriteEntry,
     get_workspace,
 )
+from tests.workspace.conftest import refuse_first_read
 
 # ---------------------------------------------------------------------------
 # FileEntry model
@@ -112,6 +116,34 @@ class TestValidatePath:
         with pytest.raises(PermissionError, match="escapes workspace root"):
             fs.resolve_path("/etc/passwd")
 
+    def test_a_symlink_out_of_the_tree_raises(self, tmp_path: Path) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (fs.root / "link").symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(PathEscapeError):
+            fs.resolve_path("link/secret.txt")
+
+    def test_a_first_answer_outside_the_root_is_asked_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What Windows answers when another writer creates the directory meanwhile."""
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        candidate = fs.root / "new" / "a.txt"
+        first_answers = [tmp_path / "elsewhere" / "a.txt"]
+        real_resolve = Path.resolve
+
+        def racing(self: Path, strict: bool = False) -> Path:
+            if self == candidate and first_answers:
+                return first_answers.pop()
+            return real_resolve(self, strict)
+
+        monkeypatch.setattr(Path, "resolve", racing)
+
+        assert fs.resolve_path("new/a.txt") == candidate
+        assert not first_answers
+
 
 # ---------------------------------------------------------------------------
 # Filesystem.read
@@ -134,6 +166,31 @@ class TestFilesystemRead:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         with pytest.raises(PermissionError):
             fs.read("../../etc/passwd")
+
+    @pytest.mark.parametrize("method", ["read", "read_bytes"])
+    def test_a_read_refused_once_is_answered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("a.txt", b"whole")
+        refused = refuse_first_read(monkeypatch, "read_bytes")
+
+        assert getattr(fs, method)("a.txt") == b"whole"
+        assert refused
+
+    @pytest.mark.parametrize("method", ["read", "read_bytes"])
+    def test_an_escaping_path_is_not_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        monkeypatch.setattr(locks, "sys", MagicMock(platform="win32"))
+        clock = MagicMock()
+        monkeypatch.setattr(locks, "time", clock)
+
+        with pytest.raises(PathEscapeError):
+            getattr(fs, method)("../../etc/passwd")
+
+        clock.sleep.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +283,10 @@ class TestFilesystemWriteAtomicity:
             thread.start()
             try:
                 while not finished.is_set():
-                    observed = target.read_bytes()
+                    try:
+                        observed = target.read_bytes()
+                    except PermissionError:  # Windows, while the file is being replaced
+                        continue
                     if observed == payload_a or observed == payload_b:
                         whole.add(observed[:1])
                     else:
@@ -285,6 +345,7 @@ class TestFilesystemWriteAtomicity:
         assert sorted(child.name for child in directory.iterdir()) == ["keep.txt"]
         assert (directory / "keep.txt").read_bytes() == b"original"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits")
     def test_overwrite_preserves_the_existing_file_mode(self, tmp_path: Path) -> None:
         """Staging must not carry ``mkstemp``'s 0600 onto the published file.
 
@@ -461,6 +522,7 @@ class TestFilesystemWriteMany:
         assert list(root.iterdir()) == []
         assert not (tmp_path / "escape.txt").exists()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX mode bits")
     def test_it_preserves_an_existing_files_mode(self, tmp_path: Path) -> None:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         target = tmp_path / "team-1" / "script.sh"
@@ -486,7 +548,7 @@ class TestFilesystemWriteMany:
             while not stop.is_set():
                 try:
                     seen.append(target.read_bytes())
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError):  # the second: Windows, mid-replace
                     continue
 
         thread = threading.Thread(target=reader)
@@ -501,6 +563,40 @@ class TestFilesystemWriteMany:
 
         assert seen
         assert all(observed in (old, new) for observed in seen)
+
+
+# ---------------------------------------------------------------------------
+# A path that names no file
+# ---------------------------------------------------------------------------
+
+
+class TestAPathThatNamesNoFile:
+    """The error says why on every platform; Windows alone would say "denied" or "missing"."""
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            lambda fs, path: fs.read(path),
+            lambda fs, path: fs.read_bytes(path),
+            lambda fs, path: fs.write(path, b"new"),
+            lambda fs, path: fs.write_many([WriteEntry(path=path, data=b"new")]),
+            lambda fs, path: fs.delete(path),
+        ],
+        ids=["read", "read_bytes", "write", "write_many", "delete"],
+    )
+    def test_the_reason_is_named(
+        self, tmp_path: Path, operation: Callable[[Filesystem, str], object]
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("docs/a.txt", b"kept")
+
+        with pytest.raises(IsADirectoryError):
+            operation(fs, "docs")
+        for through_a_file in ("docs/a.txt/x", "docs/a.txt/x/y"):
+            with pytest.raises(NotADirectoryError):
+                operation(fs, through_a_file)
+
+        assert fs.read("docs/a.txt") == b"kept"
 
 
 # ---------------------------------------------------------------------------
@@ -522,10 +618,39 @@ class TestFilesystemDelete:
         with pytest.raises(FileNotFoundError):
             fs.delete("ghost.txt")
 
+    def test_delete_lands_while_a_reader_has_the_file_open(self, tmp_path: Path) -> None:
+        """Red on Windows alone, which refuses the delete until the reader closes."""
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("a.txt", b"read")
+        reader = (fs.root / "a.txt").open("rb")
+        threading.Timer(0.2, reader.close).start()
+
+        fs.delete("a.txt")
+
+        assert not fs.exists("a.txt")
+
     def test_delete_validates_path(self, tmp_path: Path) -> None:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         with pytest.raises(PermissionError):
             fs.delete("../../etc/passwd")
+
+
+class TestFilesystemRmdir:
+    def test_a_removal_refused_once_continues_with_what_is_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("docs/a.txt", b"a")
+        fs.write("docs/b.txt", b"b")
+        monkeypatch.setattr(locks, "sys", MagicMock(platform="win32"))
+        refused = PermissionError(13, "in use")
+        unlink = MagicMock(wraps=os.unlink, side_effect=[DEFAULT, refused, DEFAULT])
+        monkeypatch.setattr(os, "unlink", unlink)
+
+        fs.rmdir("docs", recursive=True)
+
+        assert unlink.call_count == 3
+        assert not fs.exists("docs")
 
 
 # ---------------------------------------------------------------------------

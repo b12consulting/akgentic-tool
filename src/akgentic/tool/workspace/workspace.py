@@ -18,6 +18,7 @@ because that is the only other function that turns a name into a tree.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -31,6 +32,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from akgentic.core.utils.serializer import SerializableBaseModel
+from akgentic.tool.core.locks import retry_while_open
 from akgentic.tool.workspace.models import (
     GIT_DIR_SUFFIX,
     META_DIR_SUFFIX,
@@ -280,9 +282,31 @@ class Filesystem:
                 but it lets a caller tell an escaping path apart from an
                 OS-level denial on a path that is perfectly legal.
         """
-        resolved = (self._root / path).resolve()
-        if not self.contains(resolved):
-            raise PathEscapeError(f"Path '{path}' escapes workspace root")
+        candidate = self._root / path
+        # Twice: on Windows, a directory another writer creates during ``resolve`` makes it
+        # answer in the ``\\?\`` form, which never compares as inside the root.
+        for _ in range(2):
+            resolved = candidate.resolve()
+            if self.contains(resolved):
+                return resolved
+        raise PathEscapeError(f"Path '{path}' escapes workspace root")
+
+    def _resolve_file(self, path: str) -> Path:
+        """:meth:`resolve_path` for a file, refusing what cannot be one.
+
+        Checked here because Windows does not name the reason: it reports a
+        directory as a permission error, and a path through a file as a missing one.
+
+        Raises:
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
+            PermissionError: if *path* escapes the workspace root.
+        """
+        resolved = self.resolve_path(path)
+        if resolved.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(resolved))
+        if not next(parent for parent in resolved.parents if parent.exists()).is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(resolved))
         return resolved
 
     def read(self, path: str) -> bytes:
@@ -290,20 +314,24 @@ class Filesystem:
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        return resolved.read_bytes()
+        # Resolved before the call: an escaping path is a PermissionError too, and is
+        # refused at once.
+        return retry_while_open(self._resolve_file(path).read_bytes)
 
     def read_bytes(self, path: str) -> bytes:
         """Return the raw bytes of *path* with no decoding or pagination.
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        return resolved.read_bytes()
+        return self.read(path)
 
     def write(self, path: str, data: bytes) -> None:
         """Atomically write *data* to *path*, creating missing parent directories.
@@ -334,11 +362,13 @@ class Filesystem:
         concurrent readers on one machine, not durability across a crash.
 
         Raises:
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
         staged, resolved = self._stage(path, data)
         try:
-            os.replace(staged, resolved)
+            retry_while_open(lambda: os.replace(staged, resolved))
         except BaseException:
             # Cleanup must not mask the failure that caused it — whatever made the
             # publish fail will often make the unlink fail in the same way.
@@ -371,6 +401,8 @@ class Filesystem:
             entries: The files to publish, in order.  An empty list is a no-op.
 
         Raises:
+            IsADirectoryError: if any entry's path is a directory.
+            NotADirectoryError: if a parent of any entry's path is a file.
             PermissionError: if any entry's path escapes the workspace root.
             OSError: whatever staging or publishing raised.
         """
@@ -385,7 +417,7 @@ class Filesystem:
             raise
         for index, (source, target) in enumerate(staged):
             try:
-                os.replace(source, target)
+                retry_while_open(lambda: os.replace(source, target))
             except BaseException:
                 for pending, _ in staged[index:]:
                     with contextlib.suppress(OSError):
@@ -406,7 +438,7 @@ class Filesystem:
         Raises:
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
+        resolved = self._resolve_file(path)
         resolved.parent.mkdir(parents=True, exist_ok=True)
         # The ".tmp" suffix is part of the shape three other things match on, and
         # the shape is what makes a staging file recognisable as one: the startup
@@ -439,10 +471,11 @@ class Filesystem:
 
         Raises:
             FileNotFoundError: if the file does not exist.
+            IsADirectoryError: if *path* is a directory.
+            NotADirectoryError: if a parent of *path* is a file.
             PermissionError: if *path* escapes the workspace root.
         """
-        resolved = self.resolve_path(path)
-        resolved.unlink()
+        retry_while_open(self._resolve_file(path).unlink)
 
     def list(self, path: str = "") -> list[FileEntry]:
         """List immediate children of *path* (non-recursive).
@@ -497,10 +530,8 @@ class Filesystem:
         """
         self.resolve_path(path)
         target = self._root / path
-        if recursive:
-            shutil.rmtree(target)
-        else:
-            target.rmdir()
+        # A second try continues with what is left.
+        retry_while_open(lambda: shutil.rmtree(target) if recursive else target.rmdir())
 
     def exists(self, path: str) -> bool:
         """Return ``True`` if *path* exists inside the workspace.

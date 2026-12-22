@@ -18,7 +18,6 @@ become an argument to ``sleep``.
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -35,6 +34,7 @@ from akgentic.tool.sandbox.docker import (
     SANDBOX_IMAGE_BUILD_TIMEOUT_S,
     WORKSPACE_PATH_LABEL,
     DockerBackend,
+    _container_user,
 )
 from akgentic.tool.workspace.execution import EXEC_SHUTDOWN_GRACE_S
 
@@ -151,7 +151,7 @@ def expected_argv(
         f"akgentic.workspace_path={workspace_path}",
         "--read-only",
         "--user",
-        f"{os.getuid()}:{os.getgid()}",
+        _container_user(),
         "-e",
         "HOME=/home/agent",
         "--tmpfs",
@@ -466,7 +466,7 @@ def test_the_bind_mount_uses_a_custom_workspaces_root(
     monkeypatch.setenv("AKGENTIC_WORKSPACES_ROOT", "/workspaces")
     _backend, argv = start_and_capture(mock_run)
 
-    assert workspace_mount(argv) == "/workspaces/team-1:/workspace"
+    assert workspace_mount(argv) == f"{Path('/workspaces/team-1').resolve()}:/workspace"
 
 
 @patch.object(DockerBackend, "_ensure_image")
@@ -483,7 +483,7 @@ def test_the_bind_mount_normalizes_a_trailing_slash_in_the_root(
     _backend, argv = start_and_capture(mock_run)
 
     volume = workspace_mount(argv)
-    assert volume == "/workspaces/team-1:/workspace", (
+    assert volume == f"{Path('/workspaces/team-1').resolve()}:/workspace", (
         f"Volume mount must not contain double slash: got '{volume}'"
     )
 
@@ -508,7 +508,7 @@ def test_user_carries_the_host_uid_and_gid(
     """
     _backend, argv = start_and_capture(mock_run)
 
-    assert value_after(argv, "--user") == f"{os.getuid()}:{os.getgid()}"
+    assert value_after(argv, "--user") == _container_user()
     assert "--read-only" in argv
 
 
@@ -1057,6 +1057,7 @@ def test_exec_with_cwd_builds_correct_docker_command(mock_popen: MagicMock) -> N
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=None,
         preexec_fn=None,
     )
@@ -1088,6 +1089,7 @@ def test_exec_without_cwd_uses_workspace_root(mock_popen: MagicMock) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         env=None,
         preexec_fn=None,
     )
@@ -1120,7 +1122,7 @@ def test_exec_captures_non_zero_exit_code(mock_popen: MagicMock) -> None:
     assert result.stderr == "test failed"
 
 
-@patch(KILLPG)
+@patch(KILLPG, create=True)  # absent on Windows
 @patch(POPEN)
 def test_exec_timeout_propagates_and_signals_the_direct_child(
     mock_popen: MagicMock, mock_killpg: MagicMock

@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -235,7 +238,7 @@ class TestATornWriteLeavesThePreviousFile:
     **Since story 57-2 this no longer reaches the temp-then-replace path, and the
     change is silent rather than red.** Both specs provoke the failure by making
     ``yaml.dump`` raise, and ``_atomic_write`` now renders its YAML *before*
-    calling :func:`akgentic.tool.workspace.locks.atomic_write` — so the throw
+    calling :func:`akgentic.tool.core.locks.atomic_write` — so the throw
     happens before any temp file is created, and the ``*.tmp`` assertion below is
     satisfied by a path that never makes one. Measured: with the spine replaced by
     a straight ``target.write_text``, every spec in this class and in
@@ -294,7 +297,7 @@ class TestConcurrentPutsEndWithOneWholeFile:
 
     **Two threads in one interpreter cannot demonstrate the atomicity they need**,
     and that is measured rather than reasoned: with
-    :func:`akgentic.tool.workspace.locks.atomic_write` replaced by a straight
+    :func:`akgentic.tool.core.locks.atomic_write` replaced by a straight
     ``target.write_text``, this spec stays **green**. What it genuinely pins is the
     *absence of a lock* — that two fills neither deadlock nor raise — and that the
     surviving record comes from one writer rather than being blended.
@@ -563,8 +566,7 @@ class TestTheRecordHoldInOneProcess:
         with store.hold(TREE_KEY, "a.md"):
             pass
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the directory mode this rests on")
-    def test_a_locks_directory_it_cannot_write_degrades_rather_than_raising(
+    def test_a_lock_file_it_cannot_open_degrades_rather_than_raising(
         self, roots: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """``CardGate._hold``'s stated choice, copied rather than re-decided.
@@ -574,18 +576,79 @@ class TestTheRecordHoldInOneProcess:
         that was on offer before this lock existed at all.
         """
         store = YamlDocumentStore()
-        with store.hold(TREE_KEY, "first.md"):
-            pass
-        locks_dir = meta_dir_for(TREE_KEY) / "locks"
+        store._lock_file(TREE_KEY, "a.md").mkdir(parents=True)
 
-        locks_dir.chmod(0o500)
-        try:
-            with caplog.at_level("WARNING"), store.hold(TREE_KEY, "second.md"):
-                pass
-        finally:
-            locks_dir.chmod(0o700)
+        with caplog.at_level("WARNING"), store.hold(TREE_KEY, "a.md"):
+            pass
 
         assert any("proceeding unserialised" in record.message for record in caplog.records)
+
+
+class TestARecordAReaderHasOpen:
+    """Windows refuses to replace or delete a file another handle has open."""
+
+    @staticmethod
+    def _run_against_a_reader(
+        monkeypatch: pytest.MonkeyPatch, file: Path, attempt: str, call: Callable[[], None]
+    ) -> None:
+        """Run *call* while *file* is open, and close it only after ``Path.<attempt>`` was tried."""
+        attempted = threading.Event()
+        real = getattr(Path, attempt)
+
+        def signalling(self: Path, *args: Path, **kwargs: bool) -> Path | None:
+            try:
+                return real(self, *args, **kwargs)
+            finally:
+                attempted.set()
+
+        monkeypatch.setattr(Path, attempt, signalling)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with file.open(encoding="utf-8"):
+                done = pool.submit(call)
+                assert attempted.wait(timeout=10)
+            done.result(timeout=10)
+
+    @staticmethod
+    def _assert_windows_refuses(tmp_path: Path, raw_call: Callable[[Path], None]) -> None:
+        """The control: without it, the specs below could pass on a handle that blocks nothing."""
+        if sys.platform != "win32":
+            return
+        opened = tmp_path / "opened"
+        opened.touch()
+        with opened.open(encoding="utf-8"), pytest.raises(PermissionError):
+            raw_call(opened)
+
+    def test_a_publish_lands(
+        self, roots: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = YamlDocumentStore()
+        store.put_document(TREE_KEY, DocumentEntry(path="a.md", row=_row("a.md", sha="old")))
+        published = DocumentEntry(path="a.md", row=_row("a.md", sha="new"))
+        (tmp_path / "other").touch()
+        self._assert_windows_refuses(tmp_path, lambda file: os.replace(tmp_path / "other", file))
+
+        self._run_against_a_reader(
+            monkeypatch,
+            store._file(TREE_KEY, "a.md"),
+            "replace",
+            lambda: store.put_document(TREE_KEY, published),
+        )
+
+        assert store.get_document(TREE_KEY, "a.md") == published
+
+    def test_an_eviction_lands(
+        self, roots: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = YamlDocumentStore()
+        store.put_document(TREE_KEY, DocumentEntry(path="a.md"))
+        file = store._file(TREE_KEY, "a.md")
+        self._assert_windows_refuses(tmp_path, os.unlink)
+
+        self._run_against_a_reader(
+            monkeypatch, file, "unlink", lambda: store.evict(TREE_KEY, "a.md")
+        )
+
+        assert not file.exists()
 
 
 class TestBackendSelectionIsSelfResolved:

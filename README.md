@@ -725,7 +725,7 @@ runs commands on its own worker thread, so an exec-enabled tree runs one actor, 
 **`#Workspace` is one per team like the other five, and one per *tree* within a team.** Epic 51 made
 it a hosted singleton so that one actor per tree could hold the exec lease, the document cache, the
 retrieval index and the write gate; epic 52 moved every one of those onto the tree itself — a marker
-file, YAML records under a metadata sibling, an `fcntl.flock` — so the actor holds **no shared
+file, YAML records under a metadata sibling, a file lock — so the actor holds **no shared
 state**, and the hosting was removed with the state that motivated it. What it still owns is
 dispatch: exec runs on its own worker thread, and the retrieval indexing pipeline whose workers
 report to its mailbox. **Two teams over one tree therefore get two actors, and that is correct** —
@@ -1071,7 +1071,7 @@ the [workspace README](src/akgentic/tool/workspace/README.md#where-the-files-liv
 cells and the permission. Traversal out of that root is rejected.
 
 **A mutation of a file the agent has read is refused unless the file is still what that agent last
-read**, and the check and the write happen together under an `fcntl.flock` held on the path — on the
+read**, and the check and the write happen together under a file lock held on the path — on the
 *tree*, so two teams and two processes over one mounted volume are ordered by the same thing. A
 `workspace_write` over an unread existing file is refused too; `workspace_delete` needs no prior
 read, because a delete replaces nothing and so holds no view to protect. Reads stay on the
@@ -1704,6 +1704,7 @@ src/akgentic/tool/
     │   commands.py           # CommandRegistry
     │   context_update.py     # ContextUpdater — one Context update block per turn
     │   factory.py            # ToolFactory
+    │   locks.py              # hold, retry_while_open, atomic_write — how a file is locked
     │   event.py              # ToolStateEvent, CommandArg, CommandDescriptor,
     │   │                     #   CommandsAnnouncedEvent — package-global contracts
     │   observer.py           # ToolObserver, ActorToolObserver — the global observers;

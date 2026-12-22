@@ -121,8 +121,10 @@ def _pattern_escapes(pattern: str) -> bool:
     Returns:
         True when the pattern is absolute or carries a ``..`` component.
     """
-    candidate = PurePosixPath(pattern)
-    return candidate.is_absolute() or ".." in candidate.parts
+    # ``anchor``, not ``is_absolute()``: on Windows ``/etc`` and ``C:x`` are not absolute,
+    # and ``Path.glob`` refuses them all the same.
+    candidate = Path(pattern)
+    return bool(candidate.anchor) or ".." in candidate.parts
 
 
 def _maybe_resize(data: bytes, suffix: str, max_dim: int, root: Path, path: str) -> bytes:
@@ -447,7 +449,7 @@ def _render_glob(backend: Filesystem, pattern: str, path: str, max_results: int)
             reverse=True,
         )
         truncated = len(all_matches) > max_results
-        shown = [str(m.relative_to(backend.root)) for m in all_matches[:max_results]]
+        shown = [m.relative_to(backend.root).as_posix() for m in all_matches[:max_results]]
         if not shown:
             return "No files found."
         result = "\n".join(shown)
@@ -493,7 +495,8 @@ def _render_grep(
             return "No matches found."
 
         result_lines = [
-            f"{fpath.relative_to(backend.root)}:{lineno}: {line}" for fpath, lineno, line in matches
+            f"{fpath.relative_to(backend.root).as_posix()}:{lineno}: {line}"
+            for fpath, lineno, line in matches
         ]
         if truncated:
             result_lines.append(_GREP_TRUNCATED_NOTE.format(n=max_results))
@@ -838,7 +841,7 @@ class ReadFactories:
             try:
                 observed = backend.read(filepath)
                 text = observed.decode("utf-8")
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 return f"File not found: {filepath}"
             except IsADirectoryError:
                 return f"Is a directory: {filepath} — use /workspace_list"

@@ -32,6 +32,7 @@ import inspect
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -51,10 +52,14 @@ from akgentic.tool.sandbox.backend import (
     SandboxBackend,
 )
 from akgentic.tool.sandbox.docker import DockerBackend
-from tests.sandbox._process_backend import LocalBackend
+from tests.sandbox._process_backend import KILLED_EXIT_CODE, LONG_COMMAND, LocalBackend
 
 POPEN = "akgentic.tool.sandbox.backend.subprocess.Popen"
 KILLPG = "akgentic.tool.sandbox.backend.os.killpg"
+
+needs_process_groups = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows has no process groups to signal"
+)
 
 #: The command's own budget. Long on purpose — see the module docstring.
 KILL_SPEC_BUDGET_S = 25.0
@@ -122,7 +127,7 @@ def test_kill_ends_a_command_that_is_actually_running(backend: LocalBackend) -> 
     killer.start()
 
     started_at = time.monotonic()
-    result = backend.exec("sh -c 'sleep 30'", "", KILL_SPEC_BUDGET_S)
+    result = backend.exec(LONG_COMMAND, "", KILL_SPEC_BUDGET_S)
     elapsed = time.monotonic() - started_at
     killer.join(timeout=KILL_SPEC_BOUND_S)
 
@@ -132,7 +137,7 @@ def test_kill_ends_a_command_that_is_actually_running(backend: LocalBackend) -> 
     )
     # The exit code, not merely "not zero": a kill that ended the wrong process
     # would also return fast if the command happened to finish on its own.
-    assert result.exit_code == -signal.SIGKILL
+    assert result.exit_code == KILLED_EXIT_CODE
 
 
 def test_stop_ends_a_command_that_is_actually_running(backend: LocalBackend) -> None:
@@ -147,12 +152,12 @@ def test_stop_ends_a_command_that_is_actually_running(backend: LocalBackend) -> 
     stopper.start()
 
     started_at = time.monotonic()
-    result = backend.exec("sh -c 'sleep 30'", "", KILL_SPEC_BUDGET_S)
+    result = backend.exec(LONG_COMMAND, "", KILL_SPEC_BUDGET_S)
     elapsed = time.monotonic() - started_at
     stopper.join(timeout=KILL_SPEC_BOUND_S)
 
     assert elapsed < KILL_SPEC_BOUND_S
-    assert result.exit_code == -signal.SIGKILL
+    assert result.exit_code == KILLED_EXIT_CODE
 
 
 class _Stopper:
@@ -284,6 +289,7 @@ def _kill_once_the_grandchild_exists(target: ProcessBackend, pid_file: Path) -> 
     target.kill()
 
 
+@needs_process_groups
 def test_kill_ends_the_grandchild_the_shell_forked(backend: LocalBackend, tmp_path: Path) -> None:
     """Decision 4b: what the shell forked dies with the shell, observed on the grandchild.
 
@@ -319,6 +325,7 @@ def test_kill_ends_the_grandchild_the_shell_forked(backend: LocalBackend, tmp_pa
         _reap(grandchild)
 
 
+@needs_process_groups
 def test_a_timeout_ends_the_grandchild_and_the_drain_returns_promptly(
     backend: LocalBackend, tmp_path: Path
 ) -> None:
@@ -347,6 +354,7 @@ def test_a_timeout_ends_the_grandchild_and_the_drain_returns_promptly(
         _reap(grandchild)
 
 
+@needs_process_groups
 def test_signal_ends_the_group_where_the_backend_declared_one() -> None:
     """``_signal(proc, True)`` is one ``killpg`` on the child's pid — its group id."""
     proc = MagicMock()
@@ -359,6 +367,7 @@ def test_signal_ends_the_group_where_the_backend_declared_one() -> None:
     proc.kill.assert_not_called()
 
 
+@needs_process_groups
 def test_signal_falls_back_to_the_child_when_the_group_is_already_gone() -> None:
     """A vanished group still gets the direct-child kill, and nothing raises."""
     proc = MagicMock()
@@ -375,7 +384,7 @@ def test_signal_ends_only_the_child_where_no_group_was_declared() -> None:
     proc = MagicMock()
     proc.pid = 4242
 
-    with patch(KILLPG) as killpg:
+    with patch(KILLPG, create=True) as killpg:  # absent on Windows
         ProcessBackend._signal(proc, False)
 
     killpg.assert_not_called()
@@ -460,7 +469,7 @@ def test_the_handle_is_released_after_a_non_zero_exit(backend: LocalBackend) -> 
 def test_the_handle_is_released_after_a_timeout(backend: LocalBackend) -> None:
     """AC11: the timeout path kills, drains, re-raises — and still clears the handle."""
     with pytest.raises(subprocess.TimeoutExpired):
-        backend.exec("sh -c 'sleep 30'", "", 0.5)
+        backend.exec(LONG_COMMAND, "", 0.5)
 
     assert backend._running is None
 

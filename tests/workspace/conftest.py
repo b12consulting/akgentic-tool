@@ -51,7 +51,7 @@ from pydantic import ValidationError
 from pykka import ActorDeadError
 
 from akgentic.tool import sandbox
-from akgentic.tool.core import ToolState
+from akgentic.tool.core import ToolState, locks
 from akgentic.tool.sandbox.backend import ExecResult, validate_command
 from akgentic.tool.vector_store.vector import VectorEntry
 from akgentic.tool.workspace.actor import (
@@ -221,6 +221,36 @@ def start_child(script: Path, workspaces_root: Path, *args: str) -> subprocess.P
     )
 
 
+def finish_child(child: subprocess.Popen[str]) -> ChildReport:
+    """Read *child*'s output until it exits.
+
+    Never ``wait()`` first: a child that fills a pipe nobody reads blocks for ever, and
+    Windows' pipes hold a few kilobytes.
+    """
+    out, err = child.communicate(timeout=CHILD_TIMEOUT_S)
+    return ChildReport(child.returncode, out.strip(), err.strip())
+
+
+def refuse_first_read(monkeypatch: pytest.MonkeyPatch, method: str) -> list[Path]:
+    """Refuse the first ``Path.<method>``, as Windows does to a read that meets a replace.
+
+    The lock module is told it runs on Windows, so the spec means the same on every
+    platform. Returns the refused path, once there is one.
+    """
+    refused: list[Path] = []
+    real = getattr(Path, method)
+
+    def refusing(self: Path, *args: Any, **kwargs: Any) -> str | bytes:
+        if not refused:
+            refused.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, refusing)
+    monkeypatch.setattr(locks, "sys", SimpleNamespace(platform="win32"))
+    return refused
+
+
 def _child_env(workspaces_root: Path) -> dict[str, str]:
     """This process's environment, pointed at the test's workspaces root.
 
@@ -289,6 +319,7 @@ def _git(tree: Path, *args: str) -> str:
         cwd=tree,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         env=env,
         check=False,
