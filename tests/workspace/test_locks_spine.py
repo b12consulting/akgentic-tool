@@ -31,6 +31,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -654,3 +655,26 @@ class TestAWaitStaysAWait:
             "opening the lock file was retried as if it were contention"
         )
         assert len(reported) == 1
+
+
+class TestTheRetryIsBounded:
+    """A file in use is waited for, but not for ever, and nothing else is waited for."""
+
+    @pytest.mark.parametrize(
+        ("error", "retried"),
+        [(PermissionError(13, "in use"), True), (FileNotFoundError(2, "gone"), False)],
+    )
+    def test_the_original_error_ends_it(
+        self, monkeypatch: pytest.MonkeyPatch, error: OSError, retried: bool
+    ) -> None:
+        operation = MagicMock(side_effect=error)
+        # A clock that runs out, so that a retry without an end fails instead of hanging.
+        clock = MagicMock(sleep=MagicMock(side_effect=[None] * 1000))
+        monkeypatch.setattr(locks, "sys", MagicMock(platform="win32"))
+        monkeypatch.setattr(locks, "time", clock)
+
+        with pytest.raises(OSError) as raised:
+            locks.retry_while_open(operation)
+
+        assert raised.value is error
+        assert (operation.call_count > 1) is retried

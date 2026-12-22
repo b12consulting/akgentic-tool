@@ -51,6 +51,7 @@ from tests.workspace.conftest import (
     FakeActorToolObserver,
     FakeOrchestratorProxy,
     finish_child,
+    refuse_first_read,
     run_child,
     start_child,
     write_script,
@@ -659,6 +660,17 @@ class TestAPolicyThatDoesNotParseRefusesTheBind:
         """The negative control: a reader that refused on *every* miss would make
         the three specs above pass while breaking every first bind there is."""
         assert read_tree_policy(WORKSPACE_PATH, "WorkspaceTool") is None
+
+    def test_a_read_refused_once_is_answered(
+        self, workspace_tree: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._corrupt("max_documents: 7\n")
+        refused = refuse_first_read(monkeypatch, "read_text")
+
+        policy = policy_on_disk()
+
+        assert refused
+        assert policy == TreePolicy(max_documents=7)
 
     def test_a_non_utf8_file_meets_the_same_refusal(
         self, orchestrator_proxy: FakeOrchestratorProxy, workspace_tree: Path

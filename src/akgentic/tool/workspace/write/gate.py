@@ -46,7 +46,7 @@ import posixpath
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING
 
 from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
@@ -264,8 +264,8 @@ def _preserve_endings(content: str, live: bytes | None) -> str:
 
 
 def _normalised(path: str) -> str:
-    """*path* as one spelling — ``""``, ``"."``, ``"./"`` and ``"a/.."`` are all ``"."``."""
-    return posixpath.normpath(path) if path else "."
+    """*path* as one spelling: the root is ``"."``, and the separator is ``/``."""
+    return posixpath.normpath(PurePath(path).as_posix())
 
 
 def _is_under(path: str, directory: str) -> bool:

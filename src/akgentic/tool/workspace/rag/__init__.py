@@ -157,7 +157,7 @@ from akgentic.tool.core import ContextState, _resolve
 # ``/workspace_rag_search`` closure's annotations with ``get_type_hints`` against
 # this module's globals, and ``RestOfLine`` is what it reads there.
 from akgentic.tool.core.commands import RestOfLine
-from akgentic.tool.core.locks import LOCKS_DIR_NAME, atomic_write, hold
+from akgentic.tool.core.locks import LOCKS_DIR_NAME, atomic_write, hold, retry_while_open
 from akgentic.tool.vector_store.protocol import VectorStoreParam, path_prefix_refusal
 from akgentic.tool.workspace.rag.actor import _INDEXABLE_EXTENSIONS
 from akgentic.tool.workspace.rag.context import render_index_state
@@ -327,7 +327,7 @@ def read_tree_policy(workspace_path: str, card_name: str) -> TreePolicy | None:
     """
     file = policy_file_for(workspace_path)
     try:
-        raw = file.read_text(encoding="utf-8")
+        raw = retry_while_open(lambda: file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as exc:

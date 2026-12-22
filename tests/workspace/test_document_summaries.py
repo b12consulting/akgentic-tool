@@ -47,6 +47,7 @@ from akgentic.tool.workspace.documents.store import (
 from akgentic.tool.workspace.models import content_sha
 from akgentic.tool.workspace.rag.context import render_index_state
 from akgentic.tool.workspace.workspace import meta_dir_for
+from tests.workspace.conftest import refuse_first_read
 
 TREE_KEY = "scope-a/notes"
 OTHER_TREE_KEY = "scope-b/notes"
@@ -320,6 +321,16 @@ class TestTheSummaryMap:
         assert set(listed) == {"a.md", "c.md", "d.md", "e.md"}
         remembered = store_module._SUMMARIES[removed.parent].files
         assert set(remembered) == {_record_file(path) for path in FIVE if path != "b.md"}
+
+    def test_a_record_refused_once_is_still_listed(
+        self, roots: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = YamlDocumentStore()
+        _seed(store)
+        refused = refuse_first_read(monkeypatch, "open")
+
+        assert set(_listed(store)) == set(FIVE)
+        assert refused
 
     def test_the_map_is_shared_by_every_store_object(self, roots: Path, parses: list[str]) -> None:
         """One map per process: a second store object over the tree starts warm."""

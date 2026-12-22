@@ -516,10 +516,8 @@ class Filesystem:
         """
         self.resolve_path(path)
         target = self._root / path
-        if recursive:
-            shutil.rmtree(target)
-        else:
-            target.rmdir()
+        # A second try continues with what is left.
+        retry_while_open(lambda: shutil.rmtree(target) if recursive else target.rmdir())
 
     def exists(self, path: str) -> bool:
         """Return ``True`` if *path* exists inside the workspace.

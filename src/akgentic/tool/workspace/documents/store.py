@@ -446,7 +446,7 @@ def _summary_or_skip(tree: _TreeSummaries, file: Path) -> DocumentSummary | None
     file: it was most often removed between the glob and the stat.
     """
     try:
-        return _summary_of(tree, file)
+        return locks.retry_while_open(lambda: _summary_of(tree, file))
     except OSError:
         tree.files.pop(file, None)
         return None

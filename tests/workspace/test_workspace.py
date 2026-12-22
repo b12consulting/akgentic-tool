@@ -8,7 +8,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
@@ -605,6 +605,24 @@ class TestFilesystemDelete:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         with pytest.raises(PermissionError):
             fs.delete("../../etc/passwd")
+
+
+class TestFilesystemRmdir:
+    def test_a_removal_refused_once_continues_with_what_is_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("docs/a.txt", b"a")
+        fs.write("docs/b.txt", b"b")
+        monkeypatch.setattr(locks, "sys", MagicMock(platform="win32"))
+        refused = PermissionError(13, "in use")
+        unlink = MagicMock(wraps=os.unlink, side_effect=[DEFAULT, refused, DEFAULT])
+        monkeypatch.setattr(os, "unlink", unlink)
+
+        fs.rmdir("docs", recursive=True)
+
+        assert unlink.call_count == 3
+        assert not fs.exists("docs")
 
 
 # ---------------------------------------------------------------------------

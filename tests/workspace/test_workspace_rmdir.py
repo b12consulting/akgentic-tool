@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -226,6 +227,21 @@ class TestTheViewGate:
         assert (workspace_tree / "docs" / "a.md").exists()
         assert (workspace_tree / "docs" / "b.md").exists()
         assert (workspace_tree / "docs").is_dir()
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="a backslash separates directories on Windows only"
+    )
+    def test_a_stale_view_is_found_under_a_path_typed_with_a_backslash(
+        self, wired_card: WorkspaceTool, workspace_tree: Path
+    ) -> None:
+        populate(workspace_tree, {"docs/sub/a.md": "a\n"})
+        read(wired_card, "docs/sub/a.md")
+        populate(workspace_tree, {"docs/sub/a.md": "changed\n"})
+
+        with pytest.raises(RetriableError, match="docs/sub/a.md: it changed since you read it"):
+            rmdir(wired_card, "docs\\sub", recursive=True)
+
+        assert (workspace_tree / "docs" / "sub" / "a.md").exists()
 
     def test_a_vanished_file_under_the_directory_refuses(
         self, wired_card: WorkspaceTool, workspace_tree: Path
