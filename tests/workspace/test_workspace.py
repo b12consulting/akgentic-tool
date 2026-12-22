@@ -562,6 +562,17 @@ class TestFilesystemDelete:
         with pytest.raises(FileNotFoundError):
             fs.delete("ghost.txt")
 
+    def test_delete_lands_while_a_reader_has_the_file_open(self, tmp_path: Path) -> None:
+        """Red on Windows alone, which refuses the delete until the reader closes."""
+        fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
+        fs.write("a.txt", b"read")
+        reader = (fs.root / "a.txt").open("rb")
+        threading.Timer(0.2, reader.close).start()
+
+        fs.delete("a.txt")
+
+        assert not fs.exists("a.txt")
+
     def test_delete_validates_path(self, tmp_path: Path) -> None:
         fs = Filesystem(base_path=str(tmp_path), workspace_name="team-1")
         with pytest.raises(PermissionError):

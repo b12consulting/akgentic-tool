@@ -841,7 +841,7 @@ class ReadFactories:
             try:
                 observed = backend.read(filepath)
                 text = observed.decode("utf-8")
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 return f"File not found: {filepath}"
             except IsADirectoryError:
                 return f"Is a directory: {filepath} — use /workspace_list"

@@ -459,7 +459,7 @@ class Filesystem:
             FileNotFoundError: if the file does not exist.
             PermissionError: if *path* escapes the workspace root.
         """
-        self._resolve_file(path).unlink()
+        retry_while_open(self._resolve_file(path).unlink)
 
     def list(self, path: str = "") -> list[FileEntry]:
         """List immediate children of *path* (non-recursive).

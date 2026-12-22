@@ -669,6 +669,20 @@ class TestReadAndList:
     def test_read_of_a_missing_file(self, wired_card: WorkspaceTool) -> None:
         assert run(wired_card, "/workspace_read nowhere.md") == "File not found: nowhere.md"
 
+    @pytest.mark.parametrize(
+        ("command", "refusal"),
+        [
+            ("/workspace_read a.md/x", "File not found: a.md/x"),
+            ("/workspace_write a.md/x new", "Not a directory: a parent of a.md/x is a file"),
+            ("/workspace_delete a.md/x", "File not found: a.md/x"),
+        ],
+    )
+    def test_a_path_through_a_file_is_a_refusal(
+        self, wired_card: WorkspaceTool, workspace_tree: Path, command: str, refusal: str
+    ) -> None:
+        populate(workspace_tree, {"a.md": "kept\n"})
+        assert run(wired_card, command) == refusal
+
     @pytest.mark.parametrize(("path", "depth"), [("", 1), ("docs", 1), ("docs", 2), ("", 0)])
     def test_list_renders_exactly_what_the_tool_renders(
         self, wired_card: WorkspaceTool, workspace_tree: Path, path: str, depth: int

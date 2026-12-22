@@ -1174,6 +1174,8 @@ class CardGate:
             return _denied(exc)
         except IsADirectoryError:
             return _rejected(f"Is a directory: {path}")
+        except NotADirectoryError:
+            return _rejected(f"Not a directory: a parent of {path} is a file")
         except FileNotFoundError:
             return _rejected(PUBLISH_LOST_MSG)
         self._accept(path, data)
@@ -1202,7 +1204,7 @@ class CardGate:
             tree.delete(path)
         except PermissionError as exc:
             return _denied(exc)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return _rejected(f"File not found: {path}")
         self._forget(path)
         return _accepted(f"Deleted: {path}")

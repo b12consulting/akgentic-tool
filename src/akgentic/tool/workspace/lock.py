@@ -404,6 +404,8 @@ class FileLockBackend:
             tree_key,
             marker,
         )
+        # Never ``retry_while_open``: by the second try the marker may be the one another
+        # acquirer has just created, and two runs would hold the tree.
         marker.unlink(missing_ok=True)
         grant = self._claim(marker, ticket)
         return grant if grant is not None else LockGrant(refusal=exec_busy())
@@ -425,7 +427,8 @@ class FileLockBackend:
         **The read and the unlink are not atomic**, and the window is named
         rather than closed: between the parse and the unlink another acquirer
         could take the marker over as stale and write its own, which this
-        release then removes. It is microseconds against a staleness window of
+        release then removes. It is microseconds (up to about a second on Windows,
+        while a reader has the marker open) against a staleness window of
         ``budget + LEASE_GRACE_S`` (≥ 20 s at the shipped defaults), and the
         failure is one spurious extra grant, never a lost hold. Closing it needs
         a rename dance or a directory lock — a design change, not a hardening.
