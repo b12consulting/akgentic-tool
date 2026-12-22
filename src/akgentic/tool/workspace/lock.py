@@ -55,7 +55,6 @@ from uuid import uuid4
 from pydantic import ValidationError, model_validator
 
 from akgentic.core.utils.serializer import SerializableBaseModel
-from akgentic.tool.core.locks import retry_while_open
 from akgentic.tool.workspace.workspace import meta_dir_for
 
 logger = logging.getLogger(__name__)
@@ -112,8 +111,8 @@ EXEC_LOCK_FILENAME = "exec.lock"
 
 One tree, one marker: this hold is over the **whole** tree, exactly as the
 actor's lease was. The ``flock`` families are a different mechanism in different
-files — a file lock under ``<meta>/locks/``, taken and released inside one
-operation, whose idiom lives in :mod:`akgentic.tool.core.locks` and whose
+files — an ``fcntl.flock`` under ``<meta>/locks/``, taken and released inside one
+operation, whose idiom lives in :mod:`akgentic.tool.workspace.locks` and whose
 four lock files belong to the write, journal, document-record and tree-policy
 capabilities. The two must not be confused: this one fences a shell command whose
 write set is unknowable, those ones close a check-then-write window on a named
@@ -404,8 +403,6 @@ class FileLockBackend:
             tree_key,
             marker,
         )
-        # Never ``retry_while_open``: by the second try the marker may be the one another
-        # acquirer has just created, and two runs would hold the tree.
         marker.unlink(missing_ok=True)
         grant = self._claim(marker, ticket)
         return grant if grant is not None else LockGrant(refusal=exec_busy())
@@ -427,8 +424,7 @@ class FileLockBackend:
         **The read and the unlink are not atomic**, and the window is named
         rather than closed: between the parse and the unlink another acquirer
         could take the marker over as stale and write its own, which this
-        release then removes. It is microseconds (up to about a second on Windows,
-        while a reader has the marker open) against a staleness window of
+        release then removes. It is microseconds against a staleness window of
         ``budget + LEASE_GRACE_S`` (≥ 20 s at the shipped defaults), and the
         failure is one spurious extra grant, never a lost hold. Closing it needs
         a rename dance or a directory lock — a design change, not a hardening.
@@ -439,7 +435,7 @@ class FileLockBackend:
         """
         marker = self._marker(tree_key)
         try:
-            raw = marker.read_text(encoding="utf-8")
+            raw = marker.read_text()
         except FileNotFoundError:
             return
         try:
@@ -454,7 +450,7 @@ class FileLockBackend:
             return
         if held.run_id != run_id:
             return
-        retry_while_open(lambda: marker.unlink(missing_ok=True))
+        marker.unlink(missing_ok=True)
 
     def holder(self, tree_key: str, budget_s: float) -> LockMarker | None:
         """Return the hold *tree_key* is under, or ``None`` — see :meth:`LockBackend.holder`.
@@ -486,7 +482,7 @@ class FileLockBackend:
         """
         marker = self._marker(tree_key)
         try:
-            raw = marker.read_text(encoding="utf-8")
+            raw = marker.read_text()
         except FileNotFoundError:
             return None
         try:
@@ -513,7 +509,7 @@ class FileLockBackend:
             return None
         run_id = new_run_id()
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w") as handle:
                 handle.write(
                     LockMarker(
                         run_id=run_id,

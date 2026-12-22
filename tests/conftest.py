@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import uuid
 from collections.abc import Iterator
 from unittest.mock import patch
@@ -48,11 +47,7 @@ def _no_group_kill_on_the_mock_pid() -> Iterator[None]:
     today; this turns a forgotten patch into a red test rather than a dead
     process. A spec that runs a real child goes through to the real call, and a
     spec's own ``patch`` of the same target still wins, since it nests inside.
-    Windows has no group kill to guard.
     """
-    if sys.platform == "win32":
-        yield
-        return
     real_killpg = os.killpg
 
     def guarded(pgid: int, sig: int) -> None:

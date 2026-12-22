@@ -5,7 +5,7 @@ only after the live file still matches what this agent observed (ADR-036 §3).
 The check and the write are one *locked region* — returning a verdict and letting
 the caller write would reopen the window the gate exists to close.
 
-**What closes that window is a file lock, not a mailbox**
+**What closes that window is an ``fcntl.flock`` on a file, not a mailbox**
 (ADR-051 Decision 3). An actor's mailbox serialises one process; two workers over
 one mounted tree run two actors that cannot see each other, and the file lock is
 exclusive exactly where the mailbox is not. It follows that **no single-process
@@ -46,10 +46,9 @@ import posixpath
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.edit import (
     EditItem,
     EditMatcher,
@@ -67,6 +66,7 @@ from akgentic.tool.workspace.edit import (
     write_and_diff,
 )
 from akgentic.tool.workspace.lock import LockBackend, mutation_busy
+from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.models import (
     MAX_REJECTION_DIFF_LINES,
     OUT_OF_BAND_AUTHOR,
@@ -264,8 +264,8 @@ def _preserve_endings(content: str, live: bytes | None) -> str:
 
 
 def _normalised(path: str) -> str:
-    """*path* as one spelling: the root is ``"."``, and the separator is ``/``."""
-    return posixpath.normpath(PurePath(path).as_posix())
+    """*path* as one spelling — ``""``, ``"."``, ``"./"`` and ``"a/.."`` are all ``"."``."""
+    return posixpath.normpath(path) if path else "."
 
 
 def _is_under(path: str, directory: str) -> bool:
@@ -501,7 +501,7 @@ class CardGate:
     def _hold(self, paths: Sequence[str]) -> Iterator[None]:
         """Hold every path's lock for the duration of the block.
 
-        The hold itself is :func:`akgentic.tool.core.locks.hold`'s — the
+        The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s — the
         ``flock`` under ``<meta>/locks/``, the sorted acquisition order that
         makes a deadlock impossible, and the never-unlink rule are argued there.
         What stays here is **which** files this family contends on:
@@ -1174,8 +1174,6 @@ class CardGate:
             return _denied(exc)
         except IsADirectoryError:
             return _rejected(f"Is a directory: {path}")
-        except NotADirectoryError:
-            return _rejected(f"Not a directory: a parent of {path} is a file")
         except FileNotFoundError:
             return _rejected(PUBLISH_LOST_MSG)
         self._accept(path, data)
@@ -1204,7 +1202,7 @@ class CardGate:
             tree.delete(path)
         except PermissionError as exc:
             return _denied(exc)
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
             return _rejected(f"File not found: {path}")
         self._forget(path)
         return _accepted(f"Deleted: {path}")

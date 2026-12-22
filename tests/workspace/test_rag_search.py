@@ -1652,7 +1652,7 @@ class TestScopeIsolation:
     ) -> None:
         """The other workspace's chunks are a better cosine match and still absent.
 
-        ``inmemory._map_search_hits`` resolves ``{ref_id: entry}``
+        ``InMemoryBackend._map_search_hits`` resolves ``{ref_id: entry}``
         last-one-wins, so two entries sharing a ``ref_id`` across scopes would be
         indistinguishable on the read path. Story 45-7 put the scope inside the
         ``chunk_id`` digest, which makes the ids distinct; this is the spec that

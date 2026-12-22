@@ -9,7 +9,7 @@ here is the one definition and the two views of it, written once.
 
 **This module imports nothing but the standard library**, and that is
 load-bearing rather than tidy, exactly as it is for
-:mod:`akgentic.tool.core.locks`. ``read/`` may not import ``rag/``'s private
+:mod:`akgentic.tool.workspace.locks`. ``read/`` may not import ``rag/``'s private
 helper and ``rag/`` may not import ``read/``'s: a capability reaching into a peer
 is a runtime edge between two modules that are meant to be deletable
 independently, and it is precisely the edge this module removes. A module naming

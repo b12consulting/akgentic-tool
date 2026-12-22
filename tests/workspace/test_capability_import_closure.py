@@ -72,10 +72,19 @@ SPINE = frozenset(
         # ``akgentic.tool.errors``, outside this package, so it is never a node in
         # this graph at all. Only the package's own modules are.
         f"{PACKAGE}.event",
+        # The one ``flock`` idiom, shared by four capabilities' four lock families
+        # since story 57-2 and importing nothing but the standard library. It earns
+        # ``SPINE`` on the same evidence ``readers.py`` does — consumers spread
+        # across several capabilities rather than one — and it is the entry whose
+        # *absence* is measurable: removing it from this set reddens both
+        # assertions below for ``write``, ``journal`` and ``rag``, and neither one
+        # for ``read`` or ``execution``. Adding it reddens nothing, because an
+        # extra permitted entry never reddens a subset test.
+        f"{PACKAGE}.locks",
         # The one definition of a line break and the two functions over it, shared
         # by the two capabilities that number a document's lines since story 58-1
         # and importing nothing but ``re``. It earns ``SPINE`` on the same evidence
-        # ``readers.py`` does — consumers in more than one capability, at the package
+        # ``locks.py`` did — consumers in more than one capability, at the package
         # root rather than under one of them — and its *absence* is measured:
         # removing it from this set reddens **both** assertions below for ``read``
         # and ``rag``, with
@@ -335,8 +344,12 @@ CAPABILITY_SPINE_REACH: dict[str, frozenset[str]] = {
             f"{PACKAGE}.workspace",
         }
     ),
+    # ``locks`` joins the three here: ``CardGate._hold`` calls it on every gated
+    # mutation. Removing this entry reddens nothing (a subset assertion), which is
+    # why the closure row above carries the observable instead.
     "write": frozenset(
         {
+            f"{PACKAGE}.locks",
             f"{PACKAGE}.models",
             f"{PACKAGE}.readers",
             f"{PACKAGE}.workspace",
@@ -349,7 +362,7 @@ CAPABILITY_SPINE_REACH: dict[str, frozenset[str]] = {
     # entry here rather than the obvious one: it is reached *only* through that
     # in-function import, so a graph that followed no transitive edge would miss
     # it while still satisfying a mere "non-empty" check.
-    "journal": frozenset({f"{PACKAGE}.models", f"{PACKAGE}.readers"}),
+    "journal": frozenset({f"{PACKAGE}.locks", f"{PACKAGE}.models", f"{PACKAGE}.readers"}),
     # The widest of the four, and stated in full rather than trimmed to match the
     # others: ``rag/`` reaches ``workspace`` (``meta_dir_for``, ``get_workspace``),
     # ``readers`` (the extraction configuration), ``documents.models`` (the
@@ -377,6 +390,7 @@ CAPABILITY_SPINE_REACH: dict[str, frozenset[str]] = {
             f"{PACKAGE}.documents.models",
             f"{PACKAGE}.documents.store",
             f"{PACKAGE}.lines",
+            f"{PACKAGE}.locks",
             f"{PACKAGE}.models",
             f"{PACKAGE}.readers",
             f"{PACKAGE}.workspace",

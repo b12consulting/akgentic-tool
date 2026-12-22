@@ -12,7 +12,6 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -185,13 +184,6 @@ _BUILD_STDERR_TAIL_LINES: int = 20
 """How much of a failed build's stderr goes into the raised message."""
 
 
-def _container_user() -> str:
-    """The container's ``uid:gid``: this process's own, or ``1000:1000`` on Windows."""
-    if sys.platform == "win32":
-        return "1000:1000"
-    return f"{os.getuid()}:{os.getgid()}"
-
-
 def _stderr_tail(stderr: str | bytes | None) -> str:
     """Last few lines of a build's captured stderr, ready to paste into a message."""
     if stderr is None:
@@ -276,12 +268,12 @@ class DockerBackend(ProcessBackend):
         """
         entries = (
             "root:x:0:0:root:/root:/bin/bash\n"
-            f"{SANDBOX_USER_NAME}:x:{_container_user()}:"
+            f"{SANDBOX_USER_NAME}:x:{os.getuid()}:{os.getgid()}:"
             f"{SANDBOX_USER_NAME}:{SANDBOX_HOME}:/bin/sh\n"
             "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
         )
         handle, path = tempfile.mkstemp(prefix="akgentic-sandbox-passwd-")
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as passwd_file:
+        with os.fdopen(handle, "w", encoding="utf-8") as passwd_file:
             passwd_file.write(entries)
         os.chmod(path, 0o644)
         return path
@@ -302,10 +294,7 @@ class DockerBackend(ProcessBackend):
         if os.environ.get("AKGENTIC_SANDBOX_IMAGE"):
             return
         check = subprocess.run(
-            ["docker", "images", "-q", SANDBOX_IMAGE],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+            ["docker", "images", "-q", SANDBOX_IMAGE], capture_output=True, text=True
         )
         if check.stdout.strip():
             return
@@ -332,15 +321,12 @@ class DockerBackend(ProcessBackend):
         )
         started = time.monotonic()
         with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "Dockerfile").write_text(
-                dockerfile_text, encoding="utf-8", newline="\n"
-            )
+            (Path(tmpdir) / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
             try:
                 result = subprocess.run(
                     ["docker", "build", "-t", SANDBOX_IMAGE, tmpdir],
                     capture_output=True,
                     text=True,
-                    encoding="utf-8",
                     timeout=SANDBOX_IMAGE_BUILD_TIMEOUT_S,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -371,7 +357,7 @@ class DockerBackend(ProcessBackend):
             f"{WORKSPACE_PATH_LABEL}={workspace_path}",
             "--read-only",
             "--user",
-            _container_user(),
+            f"{os.getuid()}:{os.getgid()}",
             "-e",
             f"HOME={SANDBOX_HOME}",
             "--tmpfs",
@@ -427,7 +413,6 @@ class DockerBackend(ProcessBackend):
             self._run_argv(container_name, workspace_path, volume),
             capture_output=True,
             text=True,
-            encoding="utf-8",
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -528,7 +513,6 @@ class DockerBackend(ProcessBackend):
                 ["docker", "rm", "-f", container_name],
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
                 timeout=DOCKER_RM_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:

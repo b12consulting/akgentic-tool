@@ -37,9 +37,6 @@ jobs:
       - name: Type checking
         run: uv run --no-sync mypy src/
 
-      - name: Type checking for Windows
-        run: uv run --no-sync mypy src/ --platform win32
-
       - name: Linting
         run: uv run --no-sync ruff check src/
 
@@ -64,27 +61,3 @@ jobs:
           gh gist edit c0f2e0aa0a8c184ee8823dd4feefddd5 -f coverage.json badge.json
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
-
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 40
-    steps:
-      - name: Checkout akgentic-tool
-        uses: actions/checkout@v6
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v8.1.0
-        with:
-          version: "latest"
-
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Create virtual environment
-        run: uv venv --python 3.12
-
-      - name: Install dependencies
-        run: uv pip install -e ".[dev,vector_search,weaviate,docs,vision]"
-
-      - name: Run tests
-        run: uv run --no-sync pytest tests/ -rs --timeout=180

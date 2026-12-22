@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -75,7 +76,7 @@ from akgentic.tool.workspace.lock import (
 from akgentic.tool.workspace.models import MAX_COMMIT_BODY_CHARS
 from akgentic.tool.workspace.tool import WorkspaceExec, WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for
-from tests.sandbox._process_backend import KILLED_EXIT_CODE, LONG_COMMAND, LocalBackend
+from tests.sandbox._process_backend import LocalBackend
 from tests.workspace.conftest import (
     HANDSHAKE_TIMEOUT_S,
     WORKSPACE_NAME,
@@ -2527,6 +2528,21 @@ class TestADoneResultNamesItsRunAndItsCommand:
         assert format_status(first_status) != format_status(second_status)
 
 
+LONG_COMMAND = "sh -c 'sleep 30'"
+"""A real command that outlives the whole teardown budget, for the real backend.
+
+``sh`` is on the allowlist and every ``sh`` this runs on execs ``sleep`` in place
+for a single trailing command, so the direct child *is* the sleeping process and
+``Popen.kill`` reaches it. A shell that forked instead would leave a grandchild
+holding the pipes — which is the hazard :data:`EXEC_SHUTDOWN_GRACE_S` bounds, and
+which the wedged-worker spec below reproduces deliberately rather than by luck.
+
+**Its budget is deliberately not shortened.** Under a short budget the *budget*
+would end the run and every assertion below would pass with the kill removed —
+the exact narrowing these specs are written against.
+"""
+
+
 @pytest.fixture
 def live_exec(
     orchestrator_proxy: FakeOrchestratorProxy, workspace_tree: Path
@@ -2903,9 +2919,10 @@ class TestTeardownEndsTheRunInFlight:
 
         # AC12 — the command did not outlive teardown, and it was KILLED rather
         # than allowed to finish. ``poll() is not None`` alone would also pass
-        # for a command that simply ended, which is why the exit code is named:
-        # a ``sleep`` that ran out would have exited 0.
-        assert proc.wait(timeout=HANDSHAKE_TIMEOUT_S) == KILLED_EXIT_CODE
+        # for a command that simply ended, which is why the signal is named:
+        # nothing but SIGKILL produces -9 here.
+        assert proc.wait(timeout=HANDSHAKE_TIMEOUT_S) == -signal.SIGKILL
+        assert proc.returncode == -signal.SIGKILL
         # AC13 — killing FIRST is what makes the drain cheap: the signal lands in
         # milliseconds, so an ``on_stop`` in this order returns two orders of
         # magnitude inside the grace. Reaching the drain with a live child burns

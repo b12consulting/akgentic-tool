@@ -40,7 +40,6 @@ import os
 import shlex
 import signal
 import subprocess
-import sys
 import threading
 from collections.abc import Callable
 from typing import Protocol, runtime_checkable
@@ -391,7 +390,6 @@ class ProcessBackend:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            encoding="utf-8",
             env=env,
             preexec_fn=preexec_fn,
         )
@@ -423,8 +421,7 @@ class ProcessBackend:
         (docker's ``docker exec`` client) shares
         this process's group and gets ``Popen.kill`` alone: ``killpg`` on *that*
         group would take the caller down with it, which is why nothing here
-        guesses and the backend has to say so. Windows has no group kill, so the
-        direct child is all that is killed there.
+        guesses and the backend has to say so.
 
         Best-effort on every path. A child or a group that was already gone by
         the time the signal was sent is the outcome this asked for, so the
@@ -432,7 +429,7 @@ class ProcessBackend:
         the direct-child kill, so the worst case is today's behaviour rather
         than no kill at all.
         """
-        if sys.platform != "win32" and process_group:
+        if process_group:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
                 return

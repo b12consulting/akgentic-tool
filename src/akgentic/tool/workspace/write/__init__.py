@@ -22,7 +22,7 @@ reader which question they are asking.
 A mutation runs **on the card**, through
 :class:`~akgentic.tool.workspace.write.gate.CardGate`: it checks the live file
 against what this agent last observed and performs the write itself, inside one
-held file lock on the path (ADR-051 Decision 3). Nothing about the gate is
+held ``fcntl.flock`` on the path (ADR-051 Decision 3). Nothing about the gate is
 visible in an LLM-facing signature.
 
 **Each closure captures the card, and that is allowed.** These closures used to
