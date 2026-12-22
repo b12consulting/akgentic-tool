@@ -89,6 +89,9 @@ SPINE = frozenset(
         f"{PACKAGE}.lines",
         f"{PACKAGE}.models",
         f"{PACKAGE}.readers",
+        # What a write must pass, imported by ``workspace.py`` itself and nothing
+        # but ``models`` and the standard library.
+        f"{PACKAGE}.validation",
         f"{PACKAGE}.workspace",
     }
 )

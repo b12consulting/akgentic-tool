@@ -252,17 +252,17 @@ class TestTheViewGate:
         orchestrator_proxy: FakeOrchestratorProxy,
         workspace_tree: Path,
     ) -> None:
-        # ``build2/x`` is not under ``build``. A bare ``startswith`` would count
+        # ``build2/x.md`` is not under ``build``. A bare ``startswith`` would count
         # it, and its stale view would then refuse a removal it has nothing to
         # do with.
-        populate(workspace_tree, {"build/out.o": "o\n", "build2/x": "x\n"})
-        read(wired_card, "build2/x")
+        populate(workspace_tree, {"build/out.o": "o\n", "build2/x.md": "x\n"})
+        read(wired_card, "build2/x.md")
         bob, _bob_observer = card_for(orchestrator_proxy, "bob")
-        read(bob, "build2/x")
-        mutate(bob, "workspace_write", "build2/x", "changed\n")
+        read(bob, "build2/x.md")
+        mutate(bob, "workspace_write", "build2/x.md", "changed\n")
 
         assert rmdir(wired_card, "build", recursive=True) == "Removed: build (1 files)"
-        assert (workspace_tree / "build2" / "x").exists()
+        assert (workspace_tree / "build2" / "x.md").exists()
 
     def test_locks_cover_the_observed_paths_only(
         self, wired_card: WorkspaceTool, workspace_tree: Path

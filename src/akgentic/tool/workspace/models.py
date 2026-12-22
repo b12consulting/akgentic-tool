@@ -151,6 +151,11 @@ META_DIR_SUFFIX = ".index"
 """Suffix of the sibling metadata directory: workspace ``foo``'s lives at ``foo.index``."""
 
 GITIGNORE_NAME = ".gitignore"
+RAGIGNORE_FILE = ".ragignore"
+"""The tree's exclusion list for indexing, at the workspace root (ADR-056).
+
+Dot-prefixed, so the walk never indexes it and the dot-prefix skip covers it
+without a rule of its own."""
 
 OUT_OF_BAND_AUTHOR = "out-of-band"
 """Author of every commit no agent in this team is responsible for."""
