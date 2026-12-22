@@ -13,7 +13,6 @@ human mode — no view check, the commit attributed to ``human``.
 from __future__ import annotations
 
 import shlex
-import sys
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -22,12 +21,12 @@ import pytest
 
 import akgentic.tool.sandbox
 from akgentic.tool.core import COMMAND, TOOL_CALL, CommandRegistry, ToolFactory
-from akgentic.tool.core.locks import LOCKS_DIR_NAME
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.sandbox.backend import ALLOWED_COMMANDS
 from akgentic.tool.workspace.actor import WorkspaceActor, workspace_actor_name
 from akgentic.tool.workspace.card import WorkspaceTool as CardWorkspaceTool
 from akgentic.tool.workspace.lock import LockTicket, exec_busy, mutation_busy
+from akgentic.tool.workspace.locks import LOCKS_DIR_NAME
 from akgentic.tool.workspace.read.params import WorkspaceList, WorkspaceRead
 from akgentic.tool.workspace.tool import WorkspaceExec, WorkspaceTool
 from akgentic.tool.workspace.workspace import meta_dir_for
@@ -87,7 +86,7 @@ def populate(tree: Path, files: dict[str, str]) -> None:
     for relative, body in files.items():
         target = tree / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(body.encode("utf-8"))
+        target.write_text(body, encoding="utf-8")
 
 
 def lock_files() -> set[str]:
@@ -669,20 +668,6 @@ class TestReadAndList:
     def test_read_of_a_missing_file(self, wired_card: WorkspaceTool) -> None:
         assert run(wired_card, "/workspace_read nowhere.md") == "File not found: nowhere.md"
 
-    @pytest.mark.parametrize(
-        ("command", "refusal"),
-        [
-            ("/workspace_read a.md/x", "File not found: a.md/x"),
-            ("/workspace_write a.md/x new", "Not a directory: a parent of a.md/x is a file"),
-            ("/workspace_delete a.md/x", "File not found: a.md/x"),
-        ],
-    )
-    def test_a_path_through_a_file_is_a_refusal(
-        self, wired_card: WorkspaceTool, workspace_tree: Path, command: str, refusal: str
-    ) -> None:
-        populate(workspace_tree, {"a.md": "kept\n"})
-        assert run(wired_card, command) == refusal
-
     @pytest.mark.parametrize(("path", "depth"), [("", 1), ("docs", 1), ("docs", 2), ("", 0)])
     def test_list_renders_exactly_what_the_tool_renders(
         self, wired_card: WorkspaceTool, workspace_tree: Path, path: str, depth: int
@@ -902,9 +887,6 @@ def local_exec_card(
     del observer
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="Windows has no bash: the one it finds first launches WSL"
-)
 class TestWorkspaceExecOnARealShell:
     def test_a_pipe_reports_a_count(
         self, local_exec_card: tuple[WorkspaceTool, ExecHarness], workspace_tree: Path

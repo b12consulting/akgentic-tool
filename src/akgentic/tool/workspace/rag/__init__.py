@@ -157,8 +157,8 @@ from akgentic.tool.core import ContextState, _resolve
 # ``/workspace_rag_search`` closure's annotations with ``get_type_hints`` against
 # this module's globals, and ``RestOfLine`` is what it reads there.
 from akgentic.tool.core.commands import RestOfLine
-from akgentic.tool.core.locks import LOCKS_DIR_NAME, atomic_write, hold, retry_while_open
 from akgentic.tool.vector_store.protocol import VectorStoreParam, path_prefix_refusal
+from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, atomic_write, hold
 from akgentic.tool.workspace.rag.actor import _INDEXABLE_EXTENSIONS
 from akgentic.tool.workspace.rag.context import render_index_state
 from akgentic.tool.workspace.rag.params import (
@@ -327,7 +327,7 @@ def read_tree_policy(workspace_path: str, card_name: str) -> TreePolicy | None:
     """
     file = policy_file_for(workspace_path)
     try:
-        raw = retry_while_open(lambda: file.read_text(encoding="utf-8"))
+        raw = file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as exc:
@@ -429,7 +429,7 @@ def publish_tree_policy(workspace_path: str, declared: TreePolicy, card_name: st
 def _policy_hold(meta_dir: Path, workspace_path: str) -> Iterator[None]:
     """Hold ``<meta>/locks/policy`` for the duration of the block.
 
-    The hold itself is :func:`akgentic.tool.core.locks.hold`'s. What stays
+    The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s. What stays
     here is the file this family contends on — :data:`POLICY_LOCK_NAME`, one per
     tree, which is what makes the policy lock its own family rather than the
     document records' or the gate's.
@@ -454,7 +454,7 @@ def _policy_hold(meta_dir: Path, workspace_path: str) -> Iterator[None]:
 def _write_tree_policy(target: Path, policy: TreePolicy) -> None:
     """Dump *policy* to a temp file beside *target*, then replace it in one step.
 
-    The replace is :func:`akgentic.tool.core.locks.atomic_write`'s; what
+    The replace is :func:`akgentic.tool.workspace.locks.atomic_write`'s; what
     stays here is the **rendering** and the ``mkdir``. The spine takes text and
     knows nothing about YAML, so the policy becomes a string first — ``yaml.dump``
     with no stream returns exactly the bytes it would otherwise have written to
@@ -462,9 +462,9 @@ def _write_tree_policy(target: Path, policy: TreePolicy) -> None:
 
     **The ``mkdir`` is this caller's, not the spine's.** A first bind publishes a
     policy into a ``<meta>`` that may not exist yet, whereas the document store
-    creates its directory at its own call site long before it writes. Its callers
-    disagree about the ``mkdir``; putting it in the spine would make some of them do
-    it twice and hide where the directory comes from.
+    creates its directory at its own call site long before it writes. Two callers
+    that disagreed about the ``mkdir`` still disagree; putting it in the spine
+    would make one of them do it twice and hide where the directory comes from.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(target, yaml.dump(policy.model_dump(mode="json"), default_flow_style=False))

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import sys
 from pathlib import Path
 
 import pytest
@@ -457,16 +456,6 @@ class TestLegitimateMediaRefsAreUntouched:
 ## AC 7 — workspace_glob's pattern
 ##
 
-DRIVE_PATTERNS = [
-    pytest.param(
-        pattern,
-        marks=pytest.mark.skipif(
-            sys.platform != "win32", reason="only Windows has drives: elsewhere C: is a name"
-        ),
-    )
-    for pattern in ("C:x", "C:/x")
-]
-
 ESCAPING_GLOB_PATTERNS = [
     f"../{META_LEAF}/*",
     f"../{GIT_LEAF}/*",
@@ -474,7 +463,6 @@ ESCAPING_GLOB_PATTERNS = [
     "../../../../*/*",
     f"{{..,src}}/{META_LEAF}/*",
     "/etc/*",
-    *DRIVE_PATTERNS,
 ]
 """Including the brace form, which only escapes *after* ``_expand_braces`` has run."""
 
@@ -530,7 +518,6 @@ ESCAPING_INCLUDE_GLOBS = [
     "../../../outside/*.txt",
     f"../{OUTSIDE_DIR}/*.txt",
     "/etc/*",
-    *DRIVE_PATTERNS,
 ]
 
 

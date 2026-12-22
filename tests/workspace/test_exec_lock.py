@@ -297,7 +297,7 @@ class TestAStaleMarkerIsTakenOver:
         # for the staleness window — locking the tree for a run that never
         # started. We created it, so removing it is the one safe cleanup there
         # is, and the failure still reaches the caller.
-        def explode(fd: int, mode: str, encoding: str) -> object:
+        def explode(fd: int, mode: str) -> object:
             os.close(fd)  # never leak the descriptor the backend opened
             raise OSError(28, "No space left on device")
 

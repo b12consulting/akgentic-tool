@@ -35,7 +35,7 @@ run can reach one.
 :meth:`~akgentic.tool.workspace.workspace.Filesystem._stage` is **not** reusable
 for the write and that is not an oversight: it is root-confined by design and
 therefore cannot reach ``<meta>``. The write goes through
-:func:`~akgentic.tool.core.locks.atomic_write` instead, which every
+:func:`~akgentic.tool.workspace.locks.atomic_write` instead, which every
 capability that replaces a file under ``<meta>`` shares.
 
 **Half of "there is no lock, and none is to be added" survives; half of it was
@@ -84,7 +84,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from akgentic.core.utils.serializer import SerializableBaseModel
-from akgentic.tool.core import locks
+from akgentic.tool.workspace import locks
 from akgentic.tool.workspace.documents.models import (
     DocumentExtract,
     ExtractSummary,
@@ -430,7 +430,7 @@ def _summary_of(tree: _TreeSummaries, file: Path) -> DocumentSummary | None:
     remembered = tree.files.get(file)
     if remembered is not None and remembered.signature == _signature(file.stat()):
         return remembered.summary
-    with file.open(encoding="utf-8") as handle:
+    with file.open() as handle:
         signature = _signature(os.fstat(handle.fileno()))
         raw = handle.read()
     entry = _parse_record(raw, file)
@@ -446,7 +446,7 @@ def _summary_or_skip(tree: _TreeSummaries, file: Path) -> DocumentSummary | None
     file: it was most often removed between the glob and the stat.
     """
     try:
-        return locks.retry_while_open(lambda: _summary_of(tree, file))
+        return _summary_of(tree, file)
     except OSError:
         tree.files.pop(file, None)
         return None
@@ -575,7 +575,7 @@ class YamlDocumentStore:
         old inode number.
         """
         file = self._file(tree_key, path)
-        locks.retry_while_open(lambda: file.unlink(missing_ok=True))
+        file.unlink(missing_ok=True)
         _forget(file)
 
     def list_summaries(self, tree_key: str) -> list[DocumentSummary]:
@@ -639,7 +639,7 @@ class YamlDocumentStore:
     def hold(self, tree_key: str, path: str) -> Iterator[None]:
         """Take *path*'s record lock exclusively, and release it whatever happens.
 
-        The hold itself is :func:`akgentic.tool.core.locks.hold`'s. What
+        The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s. What
         stays here is the file this family contends on — :meth:`_lock_file`
         composes :data:`RECORD_LOCK_PREFIX` with a digest of the path, one lock
         file per record.
@@ -710,11 +710,10 @@ class YamlDocumentStore:
         """Parse one record file, or answer ``None`` and leave it where it is.
 
         Always the disk, never the summary map: this is the read every write
-        decides on. So a read that Windows refuses during a replace is retried: taken
-        for a miss, it would make the next write drop the index row.
+        decides on.
         """
         try:
-            raw = locks.retry_while_open(lambda: file.read_text(encoding="utf-8"))
+            raw = file.read_text()
         except OSError:
             return None
         return _parse_record(raw, file)
@@ -723,7 +722,7 @@ class YamlDocumentStore:
     def _atomic_write(target: Path, entry: DocumentEntry) -> None:
         """Dump *entry* to a temp file beside *target*, then replace it in one step.
 
-        The replace is :func:`akgentic.tool.core.locks.atomic_write`'s; what
+        The replace is :func:`akgentic.tool.workspace.locks.atomic_write`'s; what
         stays here is the **rendering**. The spine takes text and knows nothing
         about YAML, so the entry becomes a string first — ``yaml.dump`` with no
         stream returns exactly the bytes it would otherwise have written to one.

@@ -57,7 +57,6 @@ from tests.workspace.conftest import (
     attach_store,
     cache_of,
     read,
-    refuse_first_read,
     seed_extract,
     seed_row,
     stored_docs,
@@ -526,19 +525,6 @@ class TestMaxDocumentsCap:
         assert survivors["indexed.docx"].extract is None
         assert survivors["indexed.docx"].row is not None
         assert survivors["indexed.docx"].row.status is RagStatus.EMBEDDED
-
-    def test_a_fill_whose_read_is_refused_once_keeps_the_row(
-        self, workspaces_root: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Taken for "no record", the refusal would write the record back without its row."""
-        actor = start_actor()
-        seed_row(actor, "indexed.docx", a_row("indexed.docx"))
-        refused = refuse_first_read(monkeypatch, "read_text")
-
-        fill(actor, "indexed.docx")
-
-        assert refused
-        assert stored_entries(actor)["indexed.docx"].row is not None
 
     def test_a_record_with_no_row_is_removed_outright(self, workspaces_root: Path) -> None:
         # The other side of the same rule: with no index half to keep, the row

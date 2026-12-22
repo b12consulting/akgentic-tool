@@ -30,6 +30,7 @@ CLI installed but no daemon running skips rather than hangs.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,15 +38,27 @@ from typing import TYPE_CHECKING
 import pytest
 
 from akgentic.tool.sandbox.docker import SANDBOX_HOME, DockerBackend
-from tests.linux_docker import needs_linux_docker
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+def _daemon_available() -> bool:
+    """True when a docker daemon answers, under a bound so a dead socket cannot hang."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        probe = subprocess.run(["docker", "info"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+_DAEMON = _daemon_available()
+
 pytestmark = [
     pytest.mark.integration,
-    needs_linux_docker,
+    pytest.mark.skipif(not _DAEMON, reason="needs a running Docker daemon"),
 ]
 
 

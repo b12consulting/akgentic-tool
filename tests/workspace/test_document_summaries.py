@@ -47,7 +47,6 @@ from akgentic.tool.workspace.documents.store import (
 from akgentic.tool.workspace.models import content_sha
 from akgentic.tool.workspace.rag.context import render_index_state
 from akgentic.tool.workspace.workspace import meta_dir_for
-from tests.workspace.conftest import refuse_first_read
 
 TREE_KEY = "scope-a/notes"
 OTHER_TREE_KEY = "scope-b/notes"
@@ -239,10 +238,10 @@ class TestTheSummaryMap:
             )
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         elif leg == "mtime":
-            file.write_bytes(file.read_bytes().replace(b"status: embedding", b"status: splitting"))
+            file.write_text(file.read_text().replace("status: embedding", "status: splitting"))
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
         else:
-            file.write_bytes(file.read_bytes().replace(b"reason: short", b"reason: rather longer"))
+            file.write_text(file.read_text().replace("reason: short", "reason: rather longer"))
             os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(file)
 
@@ -321,16 +320,6 @@ class TestTheSummaryMap:
         assert set(listed) == {"a.md", "c.md", "d.md", "e.md"}
         remembered = store_module._SUMMARIES[removed.parent].files
         assert set(remembered) == {_record_file(path) for path in FIVE if path != "b.md"}
-
-    def test_a_record_refused_once_is_still_listed(
-        self, roots: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        store = YamlDocumentStore()
-        _seed(store)
-        refused = refuse_first_read(monkeypatch, "open")
-
-        assert set(_listed(store)) == set(FIVE)
-        assert refused
 
     def test_the_map_is_shared_by_every_store_object(self, roots: Path, parses: list[str]) -> None:
         """One map per process: a second store object over the tree starts warm."""
@@ -420,7 +409,7 @@ class TestTheSummaryMap:
         file = _record_file("f.md")
         before = os.stat(file)
 
-        file.write_bytes(file.read_bytes().replace(b"status: embedding", b"status: splitting"))
+        file.write_text(file.read_text().replace("status: embedding", "status: splitting"))
         os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(file)
         assert (after.st_ino, after.st_mtime_ns, after.st_size) == (

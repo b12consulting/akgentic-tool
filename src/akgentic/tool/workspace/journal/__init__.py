@@ -103,7 +103,7 @@ import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
+from akgentic.tool.workspace.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.models import (
     GIT_DIR_SUFFIX,
     GITIGNORE_NAME,
@@ -504,7 +504,7 @@ class GitJournal:
     def _holding(self) -> Iterator[None]:
         """Hold this tree's commit lock for the duration of the block.
 
-        The hold itself is :func:`akgentic.tool.core.locks.hold`'s. What
+        The hold itself is :func:`akgentic.tool.workspace.locks.hold`'s. What
         stays here is the file this family contends on —
         :data:`JOURNAL_LOCK_FILENAME`, one per tree — and the rule below about
         where the hold may be taken from, which is a property of this call site
@@ -603,7 +603,6 @@ class GitJournal:
                 cwd=self._root,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
                 timeout=self._timeout_s,
                 env=env if env is not None else _scrubbed_env(),
                 check=False,

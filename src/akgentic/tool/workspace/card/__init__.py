@@ -10,7 +10,7 @@ The default ``read_only=False`` also includes write-side callables (``workspace_
 **Reads and mutations both run here now.** A read runs on the calling agent's own
 thread against its own :class:`~akgentic.tool.workspace.workspace.Filesystem` and
 records what it saw in the card's own observation map. A mutation checks the live
-file against that observation and performs the write, inside a file lock
+file against that observation and performs the write, inside an ``fcntl.flock``
 held on the path (ADR-051 Decision 3) — a lock on the *tree*, which is what two
 workers over one mounted volume share, rather than a mailbox, which is what one
 process has.
@@ -1206,7 +1206,7 @@ class WorkspaceTool(ReadFactories, WriteFactories, CardGate, ExecFactories, RagF
         actor stopped being hosted because nothing shared lives on it any more:
         the exec hold is a marker file, the document cache is YAML under
         ``<meta>``, the retrieval index is files under ``<meta>``, and the write
-        gate is a file lock — every one of them on the tree, which is the
+        gate is an ``fcntl.flock`` — every one of them on the tree, which is the
         real unicity domain (ADR-051). Two teams over one tree therefore get two
         actors again, and that is **correct rather than a regression**: the
         arrangement epic 51 built existed to stop two actors sharing state, and

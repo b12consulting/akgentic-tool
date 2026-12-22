@@ -67,7 +67,7 @@ class TestTheLocksAreTakenInSortedPathOrder:
 
     **Since story 57-2 this pins a call contract, not the acquisition order, and
     the difference is worth stating where it will be read.** ``_hold`` now hands
-    its lock files to :func:`akgentic.tool.core.locks.hold`, which sorts and
+    its lock files to :func:`akgentic.tool.workspace.locks.hold`, which sorts and
     de-duplicates them itself — so acquisition happens in lock-file order, and
     that single global order across all four families is what makes a deadlock
     impossible. What the gate's own ``sorted(set(paths))`` still guarantees is

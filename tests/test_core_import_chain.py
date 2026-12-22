@@ -27,9 +27,9 @@ CHAIN: list[str] = [
     "factory",
 ]
 
-# Modules that sit OUTSIDE the chain: ``deferred`` depends on ``akgentic.core`` only and
-# ``locks`` on nothing. Nothing in the chain may reach for them either.
-OUTSIDE_CHAIN: list[str] = ["deferred", "locks"]
+# Modules that sit OUTSIDE the chain: they depend on ``akgentic.core`` only, and
+# nothing in the chain may reach for them either.
+OUTSIDE_CHAIN: list[str] = ["deferred"]
 
 _TRACKED: set[str] = set(CHAIN) | set(OUTSIDE_CHAIN)
 
@@ -77,7 +77,7 @@ def test_core_modules_import_only_earlier_chain_members() -> None:
 
 
 def test_outside_chain_modules_import_no_core_sibling() -> None:
-    """A module outside the chain imports no ``core/`` sibling."""
+    """A module outside the chain depends on ``akgentic.core`` only."""
     violations: list[str] = []
     for module_name in OUTSIDE_CHAIN:
         module_path = CORE_DIR / f"{module_name}.py"

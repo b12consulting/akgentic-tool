@@ -466,9 +466,8 @@ def write(tree: Path, name: str, body: str = "# Title\n\nSome text.\n") -> str:
     """Write *name* into the tree and return the digest the actor will compute."""
     target = tree / name
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = body.encode("utf-8")
-    target.write_bytes(data)
-    return content_sha(data)
+    target.write_text(body, encoding="utf-8")
+    return content_sha(body.encode("utf-8"))
 
 
 ##

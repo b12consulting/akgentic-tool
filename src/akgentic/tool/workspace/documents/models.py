@@ -184,7 +184,7 @@ def chunk_id(scope: str, path: str, source_sha: str, ordinal: int) -> str:
 
     **The scope is inside the digest, and leaving it out was a defect in this
     decision's first draft.** One ``workspace_chunks`` class holds every
-    workspace, and ``inmemory._map_search_hits`` resolves ``{ref_id:
+    workspace, and ``InMemoryBackend._map_search_hits`` resolves ``{ref_id:
     entry}`` last-one-wins — so two trees holding the same file at the same path
     with identical bytes would mint the same ``ref_id`` and the collision would be
     silent and cross-workspace.

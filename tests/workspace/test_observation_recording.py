@@ -66,7 +66,7 @@ BODY = "alpha\nbravo\ncharlie\ndelta\necho\n"
 @pytest.fixture
 def seeded_tree(workspace_tree: Path) -> Path:
     """A tree holding ``notes.md`` plus a couple of siblings."""
-    (workspace_tree / "notes.md").write_bytes(BODY.encode())
+    (workspace_tree / "notes.md").write_text(BODY, encoding="utf-8")
     (workspace_tree / "other.md").write_text("other\n", encoding="utf-8")
     sub = workspace_tree / "sub"
     sub.mkdir()
