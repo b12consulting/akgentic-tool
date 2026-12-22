@@ -221,6 +221,16 @@ def start_child(script: Path, workspaces_root: Path, *args: str) -> subprocess.P
     )
 
 
+def finish_child(child: subprocess.Popen[str]) -> ChildReport:
+    """Read *child*'s output until it exits.
+
+    Never ``wait()`` first: a child that fills a pipe nobody reads blocks for ever, and
+    Windows' pipes hold a few kilobytes.
+    """
+    out, err = child.communicate(timeout=CHILD_TIMEOUT_S)
+    return ChildReport(child.returncode, out.strip(), err.strip())
+
+
 def _child_env(workspaces_root: Path) -> dict[str, str]:
     """This process's environment, pointed at the test's workspaces root.
 

@@ -46,11 +46,11 @@ from akgentic.tool.workspace.rag.params import (
 from akgentic.tool.workspace.tool import WorkspaceTool
 from akgentic.tool.workspace.workspace import Filesystem, meta_dir_for
 from tests.workspace.conftest import (
-    CHILD_TIMEOUT_S,
     WORKSPACE_NAME,
     WORKSPACE_PATH,
     FakeActorToolObserver,
     FakeOrchestratorProxy,
+    finish_child,
     run_child,
     start_child,
     write_script,
@@ -702,9 +702,9 @@ class TestTwoProcessesPublishingAtOnce:
         meta.mkdir(parents=True, exist_ok=True)
         script = write_script(tmp_path, "policy_racer.py", body)
         children = [start_child(script, workspaces_root, tag, str(meta)) for tag in ("a", "b")]
-        reports = [(c.wait(CHILD_TIMEOUT_S), *c.communicate()) for c in children]
-        assert [code for code, _out, _err in reports] == [0, 0], reports
-        return [out.strip() for _code, out, _err in reports]
+        reports = [finish_child(child) for child in children]
+        assert [report.code for report in reports] == [0, 0], reports
+        return [report.out for report in reports]
 
     def test_two_disagreeing_binds_produce_one_policy_and_one_refusal(
         self, workspaces_root: Path, workspace_tree: Path, tmp_path: Path

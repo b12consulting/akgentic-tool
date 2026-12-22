@@ -47,8 +47,8 @@ from akgentic.tool.workspace.documents.store import (
 )
 from akgentic.tool.workspace.models import content_sha
 from tests.workspace.conftest import (
-    CHILD_TIMEOUT_S,
     WORKSPACE_PATH,
+    finish_child,
     start_child,
     watch_store,
     write_script,
@@ -235,7 +235,8 @@ class TestTwoProcessesClaimOneFile:
                 child.kill()
                 raise
 
-        assert child.wait(timeout=CHILD_TIMEOUT_S) == 0, child.communicate()
+        report = finish_child(child)
+        assert report.code == 0, report
         assert _spawns(log) == [], "the child spawned a worker for a file already claimed"
 
     def test_the_same_child_does_spawn_when_the_record_is_free(
@@ -253,9 +254,8 @@ class TestTwoProcessesClaimOneFile:
         script = write_script(tmp_path, "claimer.py", _CLAIMING_CHILD)
 
         child = start_child(script, workspaces_root, str(log), DECOY)
-        code = child.wait(timeout=CHILD_TIMEOUT_S)
-
-        assert code == 0, child.communicate()
+        report = finish_child(child)
+        assert report.code == 0, report
         assert len(_spawns(log)) == 1, _spawns(log)
         assert _row_on_disk(TARGET).status is not RagStatus.PENDING
 
@@ -356,7 +356,8 @@ class TestASupersededListSurvivesAConcurrentClear:
                 child.kill()
                 raise
 
-        assert child.wait(timeout=CHILD_TIMEOUT_S) == 0, child.communicate()
+        report = finish_child(child)
+        assert report.code == 0, report
         # Both writes survived: the parent's removal of the old id, and the
         # child's append of the id it has just superseded.
         assert _row_on_disk(TARGET).superseded_chunk_ids == [self.NEW]

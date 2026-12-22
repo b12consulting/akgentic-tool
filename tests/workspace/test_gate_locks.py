@@ -54,12 +54,12 @@ from akgentic.tool.workspace.workspace import meta_dir_for
 from akgentic.tool.workspace.write.gate import lock_file_for
 from tests import file_lock
 from tests.workspace.conftest import (
-    CHILD_TIMEOUT_S,
     WORKSPACE_NAME,
     WORKSPACE_PATH,
     ChildReport,
     FakeActorToolObserver,
     FakeOrchestratorProxy,
+    finish_child,
     mutate,
     read,
     requires_git,
@@ -118,7 +118,8 @@ class TestThePathLockIsCrossProcess:
                 )
                 time.sleep(0.02)
 
-        assert child.wait(timeout=CHILD_TIMEOUT_S) == 0
+        report = finish_child(child)
+        assert report.code == 0, report
         assert target.read_text(encoding="utf-8") == "from the other process\n"
 
     def test_two_processes_creating_one_path_produce_one_winner(
@@ -151,10 +152,10 @@ class TestThePathLockIsCrossProcess:
         )
 
         children = [start_child(script, workspaces_root, tag, str(meta)) for tag in ("a", "b")]
-        reports = [ChildReport(c.wait(CHILD_TIMEOUT_S), *c.communicate()) for c in children]
+        reports = [finish_child(child) for child in children]
 
         assert [report.code for report in reports] == [0, 0], reports
-        messages = [report.out.strip() for report in reports]
+        messages = [report.out for report in reports]
         written = [line for line in messages if "Written: race.md" in line]
         refused = [line for line in messages if "read it before overwriting" in line]
         assert len(written) == 1, f"exactly one create must survive, got {messages}"
@@ -445,7 +446,7 @@ def _drive_journal_race(
         assert child.stdout.readline().strip() == "inited", "a child failed to initialise"
         children.append(child)
     (meta / "go").write_text("x", encoding="utf-8")
-    reports = [ChildReport(c.wait(CHILD_TIMEOUT_S), *c.communicate()) for c in children]
+    reports = [finish_child(child) for child in children]
 
     from tests.workspace.conftest import journal_log
 
