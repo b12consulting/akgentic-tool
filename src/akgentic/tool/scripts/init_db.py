@@ -39,11 +39,15 @@ def main() -> int:
         logger.error('%s. Install with: pip install "akgentic-tool[postgres]"', error)
         return 1
 
+    # The driver's messages quote the value too: all of it when it does not parse, and the
+    # host, which starts with the end of the password when that contains an unescaped "@".
     try:
         conninfo_to_dict(dsn)
+        valid = dsn.count("@") <= 1
     except ProgrammingError:
-        # The driver's message quotes the value too.
-        logger.error("%s is not a valid connection string", _ENV_VAR)
+        valid = False
+    if not valid:
+        logger.error("%s is not valid. Is its password percent-encoded?", _ENV_VAR)
         return 1
 
     try:

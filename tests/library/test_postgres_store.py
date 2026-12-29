@@ -36,6 +36,7 @@ def test_the_script_needs_its_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         pytest.param("postgres://user:s3cret@localhost/db", 2, id="other-scheme"),
         pytest.param("postgresql://user:s3cret%@localhost/db", 1, id="malformed"),
+        pytest.param("postgresql://user:a@s3cret@localhost/db", 1, id="unescaped-at"),
     ],
 )
 def test_the_script_never_prints_the_password(
