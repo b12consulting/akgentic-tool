@@ -34,14 +34,14 @@ from tests.library.conftest import make_caller, make_memory, make_scope, make_sk
 
 USER = make_caller()
 ADMIN = make_caller(admin=True)
-AGENT = make_caller(agent="@Helper")
-ADMIN_AGENT = make_caller(agent="@Helper", admin=True)
-CALLERS = {"user": USER, "admin": ADMIN, "agent": AGENT, "admin-agent": ADMIN_AGENT}
 
 SUPPORT_AT_ACME = ScopeMatch(
     scope_ids=["support", "sales"],
     metadata_keys=["customer-acme", "customer-acme__case-42"],
 )
+AGENT = make_caller(agent="@Helper", match=SUPPORT_AT_ACME)
+ADMIN_AGENT = make_caller(agent="@Helper", admin=True, match=SUPPORT_AT_ACME)
+CALLERS = {"user": USER, "admin": ADMIN, "agent": AGENT, "admin-agent": ADMIN_AGENT}
 
 
 class MemoryWithExtraField(MemoryRecord):
@@ -214,6 +214,48 @@ def test_a_hidden_memory_does_not_exist_for_an_agent(library: Library, store: Li
     with pytest.raises(RecordNotFoundError):
         library.delete(hidden.id, AGENT)
     assert library.get(hidden.id, USER) == hidden
+
+
+@pytest.mark.parametrize(
+    "scope", [make_scope("hr"), make_scope(customer="contoso"), make_scope("hr", customer="acme")]
+)
+def test_an_agent_acts_only_on_the_records_whose_conditions_it_meets(
+    library: Library, store: LibraryStore, scope: Scope
+) -> None:
+    outside = make_memory(scope=scope)
+    store.insert(outside)
+
+    for call in (
+        lambda: library.get(outside.id, AGENT),
+        lambda: library.update(outside, AGENT, expected_version=1),
+        lambda: library.delete(outside.id, AGENT),
+    ):
+        with pytest.raises(RecordNotFoundError):
+            call()
+
+    assert store.get(outside.id) == outside
+    assert library.get(outside.id, USER) == outside
+
+
+def test_an_agent_without_a_match_meets_no_condition(library: Library, store: LibraryStore) -> None:
+    common, scoped = make_memory(), make_memory(scope=make_scope("support"))
+    store.insert(common)
+    store.insert(scoped)
+    agent = make_caller(agent="@Helper")
+
+    assert library.get(common.id, agent) == common
+    with pytest.raises(RecordNotFoundError):
+        library.get(scoped.id, agent)
+
+
+def test_the_untagged_memories_can_be_left_out(library: Library, store: LibraryStore) -> None:
+    style = make_memory("a", tag="style")
+    for memory in (style, make_memory("b"), make_memory("c", tag="family")):
+        store.insert(memory)
+
+    found = library.select_memories("alice", ScopeMatch(), tags=["style"], limit=1, untagged=False)
+
+    assert (found.memories, found.left_out, found.other_tags) == ([style], 0, ["family"])
 
 
 def test_the_shared_scope_is_not_a_user(library: Library, store: LibraryStore) -> None:

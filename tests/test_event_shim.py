@@ -81,6 +81,7 @@ _EXPECTED_ROOT_ALL: list[str] = [
     "team",
     "workspace",
     "MailboxTool",  # epic 34: the mailbox card joins the stable surface
+    "MemoryTool",
     "MetadataTool",
     "ModelTool",  # epic 36: the model-switch card joins the stable surface
     "NotificationTool",

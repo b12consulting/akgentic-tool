@@ -22,6 +22,7 @@ from akgentic.tool.library import (
     MemoryRecord,
     MetadataValue,
     Scope,
+    ScopeMatch,
     SkillRecord,
 )
 from akgentic.tool.library.backends.mongo import MongoLibraryStore
@@ -99,5 +100,12 @@ def make_skill(name: str = "refund", **fields: object) -> SkillRecord:
     return SkillRecord.model_validate(values)
 
 
-def make_caller(user_id: str = "alice", *, agent: str | None = None, admin: bool = False) -> Caller:
-    return Caller(author=Author(user_id=user_id, agent=agent), is_admin=admin)
+def make_caller(
+    user_id: str = "alice",
+    *,
+    agent: str | None = None,
+    admin: bool = False,
+    match: ScopeMatch | None = None,
+) -> Caller:
+    author = Author(user_id=user_id, agent=agent)
+    return Caller(author=author, is_admin=admin, match=match or ScopeMatch())

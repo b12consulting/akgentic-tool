@@ -14,6 +14,11 @@ from akgentic.tool.core.metadata_key import join_metadata_pairs
 SHARED_SCOPE = "_shared"
 """The owner of a shared record. Refused as a user id."""
 
+ANONYMOUS_USER = "anonymous"
+"""The user of a team that has none."""
+
+SCOPE_ID_PATTERN = r"^[A-Za-z0-9._-]{1,128}$"
+
 
 class MetadataValue(BaseModel):
     """One metadata condition.
@@ -107,10 +112,14 @@ class ScopeMatch(SerializableBaseModel):
 
 
 class Caller(SerializableBaseModel):
-    """Who calls the library, and whether their user is an administrator."""
+    """Who calls the library, and whether their user is an administrator.
+
+    ``match`` holds the conditions an agent meets. It is ignored for a person.
+    """
 
     author: Author
     is_admin: bool = False
+    match: ScopeMatch = ScopeMatch()
 
 
 class MemorySelection(SerializableBaseModel):

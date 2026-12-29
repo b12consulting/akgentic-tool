@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from .errors import NotAllowedError, RecordChangedError, RecordNotFoundError, RuleRefusedError
 from .models import (
+    SCOPE_ID_PATTERN,
     SHARED_SCOPE,
     AnyRecord,
     Caller,
@@ -34,7 +35,6 @@ KEPT_VERSIONS = 20
 MAX_OWNER_BYTES = 255
 MAX_METADATA_KEY_BYTES = 1024
 
-_SCOPE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 # NUL and lone surrogates. Postgres stores some of them, and then fails to read a list.
 _NOT_STORABLE = re.compile(r"[\x00\ud800-\udfff]")
 
@@ -50,16 +50,24 @@ class Library:
     # --- Choosing ---
 
     def select_memories(
-        self, user_id: str, match: ScopeMatch, *, tags: list[str], limit: int
+        self,
+        user_id: str,
+        match: ScopeMatch,
+        *,
+        tags: list[str],
+        limit: int,
+        untagged: bool = True,
     ) -> MemorySelection:
-        """Return the memories an agent loads: those with one of *tags* or none, best first."""
+        """Return the memories an agent loads, best first: those with one of *tags*, and
+        those with none if *untagged*.
+        """
         _refuse_shared_user(user_id)
         found = self._store.find_memories(owners=[user_id, SHARED_SCOPE], match=match)
         visible = [memory for memory in found if memory.deleted_at is None]
         wanted = {_clean_tag(tag) for tag in tags}
         others = {memory.tag for memory in visible if memory.tag} - wanted if wanted else set()
-        tagged = [memory for memory in visible if memory.tag not in others]
-        ranked = sorted(tagged, key=_load_order, reverse=True)
+        chosen = [m for m in visible if m.tag not in others and (untagged or m.tag)]
+        ranked = sorted(chosen, key=_load_order, reverse=True)
         loaded = ranked[:limit]
         return MemorySelection(
             memories=loaded, left_out=len(ranked) - len(loaded), other_tags=sorted(others)
@@ -85,13 +93,15 @@ class Library:
     # --- Reading ---
 
     def get(self, record_id: uuid.UUID, caller: Caller) -> AnyRecord:
-        """Return a record of the caller, or a shared one."""
+        """Return a record of the caller, or a shared one. An agent must meet its conditions."""
         user_id = caller.author.user_id
         _refuse_shared_user(user_id)
         record = self._store.get(record_id)
         if record is None or record.owner not in (user_id, SHARED_SCOPE):
             raise _not_found(record_id)
-        if _is_hidden(record) and caller.author.agent is not None:
+        if caller.author.agent is not None and (
+            _is_hidden(record) or not caller.match.matches(record.scope)
+        ):
             raise _not_found(record_id)
         return record
 
@@ -323,7 +333,7 @@ def _check_line(field: str, value: str, limit: int) -> None:
 
 def _check_scope(scope: Scope) -> None:
     _require(
-        not scope.scope_id or _SCOPE_ID.fullmatch(scope.scope_id) is not None,
+        not scope.scope_id or re.fullmatch(SCOPE_ID_PATTERN, scope.scope_id) is not None,
         "The scope id must have 1 to 128 letters, digits, '.', '_' or '-'.",
     )
     keys = [item.key for item in scope.metadata]

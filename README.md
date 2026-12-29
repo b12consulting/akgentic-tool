@@ -34,6 +34,7 @@ commands.
   - [MetadataTool](#metadatatool)
   - [NotificationTool](#notificationtool)
   - [SkillTool](#skilltool)
+  - [MemoryTool](#memorytool)
   - [MailboxTool](#mailboxtool)
   - [ModelTool](#modeltool)
   - [MCPTool](#mcptool)
@@ -62,11 +63,11 @@ running inside it. It provides:
   > from `akgentic.llm.event` instead.
 - **RetriableError** — tools signal recoverable failures; `ToolFactory` translates them to the
   framework-specific retry exception without coupling tool logic to pydantic-ai
-- **Domain tools** — twelve production-ready tool implementations covering workspace I/O **with
+- **Domain tools** — thirteen production-ready tool implementations covering workspace I/O **with
   sandboxed shell execution**, task planning, knowledge graph, web search, team management, the
-  team's business context, on-demand skill guidance, the agent's own mailbox and run-cancellation
-  surface, runtime model switching, vector-store configuration, MCP server integration, and
-  self-scheduled notifications
+  team's business context, on-demand skill guidance, notes kept between teams, the agent's own
+  mailbox and run-cancellation surface, runtime model switching, vector-store configuration, MCP
+  server integration, and self-scheduled notifications
 
 ```
 ToolCard(s)
@@ -1028,7 +1029,7 @@ Two rules follow, and they apply to the next sibling observer protocol as much a
 
 ## Tool Catalog
 
-**Twelve** tool cards ship with the package. Each one has its own README next to the code, covering
+**Thirteen** tool cards ship with the package. Each one has its own README next to the code, covering
 the `ToolCard` definition, every field and every nested capability parameter, and the full
 configuration surface — environment, extras, actor wiring and failure modes. The entries below
 are the index; the detail lives beside the module it documents.
@@ -1043,6 +1044,7 @@ are the index; the detail lives beside the module it documents.
 | `MetadataTool` | `akgentic.tool.metadata` | The team's business context, rendered once into every agent's prefix | [README](src/akgentic/tool/metadata/README.md) |
 | `NotificationTool` | `akgentic.tool.notification` | Delayed messages an agent schedules to itself | [README](src/akgentic/tool/notification/README.md) |
 | `SkillTool` | `akgentic.tool.skill` | A library of skills: the menu in the prefix, the bodies on demand | [README](src/akgentic/tool/skill/README.md) |
+| `MemoryTool` | `akgentic.tool.memory` | Short notes an agent finds again in its user's later teams | [README](src/akgentic/tool/memory/README.md) |
 | `MailboxTool` | `akgentic.tool.mailbox` | A signal naming one message in the agent's own mailbox, and the `/stop` cancel surface | [README](src/akgentic/tool/mailbox/README.md) |
 | `ModelTool` | `akgentic.tool.model` | The model roster listed, the switch between its entries, and the resulting selection persisted | [README](src/akgentic/tool/model/README.md) |
 | `MCPTool` | `akgentic.tool.mcp` | External MCP servers as pydantic-ai toolsets | [README](src/akgentic/tool/mcp/README.md) |
@@ -1434,6 +1436,15 @@ redundancy to suppress.
 every field of `SkillEntry` and `Skills` with what it costs, the menu quoted as rendered, the
 loading model, and the failure modes worth knowing.
 
+### MemoryTool
+
+Short notes that an agent saves with `remember` and finds again in its user's later teams. The list
+is in the agent's context and behind `/memories`, and only its changes are sent. The card says under
+which conditions a note applies: a scope id, the team's metadata, or none. It needs a library store
+registered by the host, and offers nothing without one.
+
+**[Full reference → `src/akgentic/tool/memory/README.md`](src/akgentic/tool/memory/README.md)**
+
 ### MailboxTool
 
 The agent's own mailbox as a capability, on two channels: `read_mailbox` on `TOOL_CALL` — a
@@ -1794,6 +1805,11 @@ src/akgentic/tool/
     │   __init__.py           # Public exports: SkillEntry, Skills, SkillTool
     │   └── tool.py           # SkillTool ToolCard + SkillEntry, Skills, MENU_HEADER;
     │                         #   no actor, no state
+    memory/
+    │   README.md           # MemoryTool reference — conditions, tags, failures
+    │   __init__.py           # Public exports: MemoryTool, Memories, Remember, Forget
+    │   state.py              # MemoryRow, MemoriesState — the list in the context + deltas
+    │   └── tool.py           # MemoryTool ToolCard; no actor
     library/
     │   __init__.py           # Public exports: Library, the records, the errors, the registration
     │   models.py             # MemoryRecord, SkillRecord, Scope, ScopeMatch, Caller, selections

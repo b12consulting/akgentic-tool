@@ -48,6 +48,8 @@ from akgentic.tool.core import (
     ToolFactory,
     ToolState,
 )
+from akgentic.tool.library import register_library_store, unregister_library_store
+from akgentic.tool.library.backends.yaml import YamlLibraryStore
 from akgentic.tool.mcp import MCPHTTPConnectionConfig
 from akgentic.tool.metadata.tool import RenderMetadata
 from tests.notification.conftest import FAKE_MESSAGE_PATH
@@ -134,6 +136,13 @@ def _kg_observer(stack: ExitStack) -> object:
     return observer
 
 
+def _memory_observer(stack: ExitStack) -> object:
+    """Without a store the card offers no tool. This one is never read or written."""
+    register_library_store(YamlLibraryStore(Path("unused")))
+    stack.callback(unregister_library_store)
+    return _permissive_observer(stack)
+
+
 def _workspace_observer(stack: ExitStack) -> object:
     proxy = FakeOrchestratorProxy()
     stack.callback(proxy.stop_all)
@@ -156,6 +165,10 @@ WIRING: dict[str, _Wiring] = {
     "MailboxTool": _Wiring(),
     "MCPTool": _Wiring(
         card_kwargs={"connection": MCPHTTPConnectionConfig(url="https://mcp.acme.example/mcp")}
+    ),
+    "MemoryTool": _Wiring(
+        observer=_memory_observer,
+        card_kwargs={"scope_ids": ["support"], "tags": ["style"], "allow_new_tags": True},
     ),
     "MetadataTool": _Wiring(param_kwargs={RenderMetadata: {"template": "Customer {name}"}}),
     "ModelTool": _Wiring(),

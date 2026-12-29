@@ -48,6 +48,7 @@ DOMAIN_PACKAGES: frozenset[str] = frozenset(
         "vector_store",
         "vector",
         "notification",
+        "memory",
         "metadata",
         "model",
         "skill",

@@ -14,6 +14,8 @@ from .errors import (
 )
 from .library import Library
 from .models import (
+    ANONYMOUS_USER,
+    SCOPE_ID_PATTERN,
     SHARED_SCOPE,
     Author,
     Caller,
@@ -36,6 +38,8 @@ from .store import (
 )
 
 __all__ = [
+    "ANONYMOUS_USER",
+    "SCOPE_ID_PATTERN",
     "SHARED_SCOPE",
     "Author",
     "Caller",
