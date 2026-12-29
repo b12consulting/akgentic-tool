@@ -1,4 +1,6 @@
-"""What ``MemoryTool`` and ``SkillTool`` share: their binding to the store, and its failures."""
+"""What ``MemoryTool`` and ``SkillTool`` share: their binding to the store, where a record
+applies, and the store's failures.
+"""
 
 from __future__ import annotations
 
@@ -39,6 +41,39 @@ class LibraryAccess:
     library: Library
     caller: Caller
     metadata: list[MetadataValue]
+
+    @property
+    def condition_names(self) -> list[str]:
+        """What the model may write in ``applies_to``."""
+        return [*self.caller.match.scope_ids, *(item.key for item in self.metadata)]
+
+    def scope(self, applies_to: list[str]) -> Scope:
+        """Turn the names the model gives into conditions, with the team's values."""
+        names = set(applies_to)
+        scope_ids = names.intersection(self.caller.match.scope_ids)
+        if not names.issubset(self.condition_names) or len(scope_ids) > 1:
+            raise RetriableError(f"applies_to accepts {self._applies_to_rule()}.")
+        depths = [n for n, item in enumerate(self.metadata, start=1) if item.key in names]
+        return Scope(
+            scope_id=next(iter(scope_ids), ""), metadata=self.metadata[: max(depths, default=0)]
+        )
+
+    def applies_to_line(self, kind: str) -> str:
+        """Describe ``applies_to`` in a docstring, for a *kind* such as ``memory``."""
+        return (
+            f"applies_to: When the {kind} applies: {self._applies_to_rule()}. An empty list means "
+            f"always. If in doubt, choose the most precise: a {kind} that is too precise is only "
+            "missing elsewhere, one that is too broad can show one client's data to another."
+        )
+
+    def _applies_to_rule(self) -> str:
+        parts = []
+        if scope_ids := self.caller.match.scope_ids:
+            parts.append(f"at most one of {quoted(scope_ids)}")
+        if keys := [item.key for item in self.metadata]:
+            order = ", where a later one includes those before it" if len(keys) > 1 else ""
+            parts.append(f"at most one of {quoted(keys)}{order}")
+        return ", and ".join(parts)
 
 
 def open_library(
@@ -87,6 +122,17 @@ def refuse_repeated_names(scope_ids: list[str], metadata_keys: list[str]) -> Non
         raise ValueError(
             f"scope_ids and scope_metadata_keys name {quoted(repeated)} more than once"
         )
+
+
+def scope_names(scope: Scope) -> list[str]:
+    """Return the conditions in the words of ``applies_to``. The last key includes the others."""
+    names = [scope.scope_id] if scope.scope_id else []
+    return names + [item.key for item in scope.metadata[-1:]]
+
+
+def describe_scope(scope: Scope) -> str:
+    """Return the conditions as a tool's answer gives them."""
+    return ", ".join(scope_names(scope)) or "always"
 
 
 def answer(operation: str, act: Callable[[], str], failed: str) -> str:

@@ -70,6 +70,8 @@ class TestCardSurface:
             "max_skills",
             "skills",
             "use_skill",
+            "create_skill",
+            "update_skill",
             "param",
         }
 
@@ -102,10 +104,12 @@ class TestCardSurface:
         assert akgentic.tool.skill.Skills is Skills
         assert akgentic.tool.skill.SkillEntry is SkillEntry
         assert set(akgentic.tool.skill.__all__) == {
+            "CreateSkill",
             "SkillEntry",
             "SkillMenu",
             "SkillTool",
             "Skills",
+            "UpdateSkill",
             "UseSkill",
         }
         assert akgentic.tool.SkillTool is SkillTool

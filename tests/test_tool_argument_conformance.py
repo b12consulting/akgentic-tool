@@ -177,7 +177,7 @@ WIRING: dict[str, _Wiring] = {
     "NotificationTool": _Wiring(card_kwargs={"message_class": FAKE_MESSAGE_PATH}),
     "PlanningTool": _Wiring(),
     "SearchTool": _Wiring(),
-    "SkillTool": _Wiring(observer=_library_observer),
+    "SkillTool": _Wiring(observer=_library_observer, card_kwargs={"scope_ids": ["support"]}),
     "TeamTool": _Wiring(),
     "WorkspaceTool": _Wiring(
         observer=_workspace_observer, card_kwargs={"workspace_id": WORKSPACE_NAME}

@@ -66,7 +66,10 @@ class SkillsState(ContextState):
                 *changed,
             ]
         if gone:
-            lines.append(f"No longer in the list, do not use them any more: {', '.join(gone)}")
+            lines.append(
+                "No longer in the list. Open one again before you use it, and stop using it if it "
+                f"does not open: {', '.join(gone)}"
+            )
         if self.left_out != previous.left_out:
             lines.append(self._left_out_line())
         return "\n".join(["**Your skills** have changed.", *lines]) if lines else None

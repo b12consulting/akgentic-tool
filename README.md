@@ -1379,8 +1379,9 @@ surface.
 
 Skills that an agent opens when it needs them: a refund procedure, an escalation policy, a report
 playbook. The names and descriptions are in the agent's context and behind `/skills`, and only their
-changes are sent. `use_skill(name)` returns the content. It needs a library store registered by the
-host, and offers nothing without one.
+changes are sent. `use_skill(name)` returns the content. With `create_skill` and `update_skill`, off
+by default, the agent also saves and corrects its user's skills. The card needs a library store
+registered by the host, and offers nothing without one.
 
 ```python
 from akgentic.tool import SkillTool
@@ -1764,7 +1765,9 @@ src/akgentic/tool/
     │                         #   PendingNotifications, CancelNotification
     skill/
     │   README.md           # SkillTool reference — conditions, failures, the header
-    │   __init__.py           # Public exports: SkillTool, SkillMenu, UseSkill, Skills, SkillEntry
+    │   __init__.py           # Public exports: SkillTool, SkillMenu, UseSkill, CreateSkill,
+    │                         #   UpdateSkill, Skills, SkillEntry
+    │   edits.py              # SkillEdit, and the pure functions behind update_skill
     │   state.py              # SkillRow, SkillsState — the list in the context + deltas
     │   └── tool.py           # SkillTool ToolCard, MENU_HEADER; no actor
     memory/
@@ -1778,7 +1781,7 @@ src/akgentic/tool/
     │   errors.py             # LibraryError and its subclasses, one per kind of refusal
     │   store.py              # LibraryStore protocol, register / unregister / get
     │   library.py            # Library — every rule: rights, limits, versions, selection
-    │   cards.py              # What MemoryTool and SkillTool share: the binding, the failures
+    │   cards.py              # What MemoryTool and SkillTool share: the binding, applies_to, the failures
     │   └── backends/
     │       _records.py       # What the backends share: a record as stored, and as read back
     │       yaml.py           # YamlLibraryStore — one file per record, one lock for all writes

@@ -28,16 +28,25 @@ from akgentic.tool.core import (
 )
 from akgentic.tool.core.observer import ToolObserver
 from akgentic.tool.errors import RetriableError
-from akgentic.tool.library import SkillRecord
+from akgentic.tool.library import (
+    SHARED_SCOPE,
+    NameTakenError,
+    RecordChangedError,
+    SkillRecord,
+    SkillSummary,
+)
 from akgentic.tool.library.cards import (
     LibraryAccess,
     ScopeId,
     answer,
+    describe_scope,
     log_failure,
     open_library,
     refuse_repeated_names,
 )
+from akgentic.tool.library.library import MAX_CONTENT, MAX_DESCRIPTION, MAX_NAME
 
+from .edits import SkillEdit, apply_edits, difference
 from .state import SkillsState
 
 MENU_HEADER = (
@@ -52,6 +61,23 @@ STORE_FAILED = (
     "The skill library does not answer, so nothing was read. Continue without it, and do not try "
     "again now."
 )
+
+WRITE_FAILED = (
+    "The skill library does not answer, and the change may not have been saved. Continue without "
+    "it, and do not try again now."
+)
+
+CREATE_DOCSTRING = f"""\
+Save a procedure that you will find again in later teams of the same user.
+
+Use it when you have worked out how to do a kind of task that will come back. Look at your
+skills first. If one is close, improve that one rather than adding a second.
+
+Args:
+    name: A short name, such as refund-policy, at most {MAX_NAME} characters.
+    description: One line, at most {MAX_DESCRIPTION} characters. It is all you see before you
+        open the skill, so say for which work to open it.
+    content: The full instructions, at most {MAX_CONTENT} characters."""
 
 
 class SkillEntry(SerializableBaseModel):
@@ -133,6 +159,14 @@ class UseSkill(BaseToolParam):
     """Open a skill."""
 
 
+class CreateSkill(BaseToolParam):
+    """Save a new personal skill."""
+
+
+class UpdateSkill(BaseToolParam):
+    """Correct a skill. A shared one gets a personal version."""
+
+
 class SkillTool(ToolCard):
     """The skills of a team's user, and those shared with everyone.
 
@@ -142,6 +176,8 @@ class SkillTool(ToolCard):
         max_skills: How many skills are listed at most, the most precise first.
         skills: The list the agent reads.
         use_skill: Open a skill, listed or not.
+        create_skill: Save a new skill for the user.
+        update_skill: Correct a skill of the user, or make their own version of a shared one.
         param: The card's own list. When it is not empty, the store and the fields above are
             not used. ``False`` switches the card off.
     """
@@ -152,6 +188,8 @@ class SkillTool(ToolCard):
 
     skills: SkillMenu | bool = True
     use_skill: UseSkill | bool = True
+    create_skill: CreateSkill | bool = False
+    update_skill: UpdateSkill | bool = False
 
     param: Skills | bool = True
 
@@ -225,19 +263,25 @@ class SkillTool(ToolCard):
         }
 
     def get_tools(self) -> list[Callable[..., Any]]:
-        """Return ``use_skill``."""
+        """Return the tools that the card enables."""
         if own := self._own_list():
             exposed = TOOL_CALL in own.expose
             return [self._use_skill_factory(own, lambda n: _read_entry(own, n))] if exposed else []
         access = self._access
-        params = _resolve(self.use_skill, UseSkill, TOOL_CALL)
-        if access is None or params is None:
+        if access is None:
             return []
 
         def read(name: str) -> str:
             return answer("use_skill", lambda: self._read(access, name), STORE_FAILED)
 
-        return [self._use_skill_factory(params, read)]
+        tools: list[Callable[..., Any]] = []
+        if use := _resolve(self.use_skill, UseSkill, TOOL_CALL):
+            tools.append(self._use_skill_factory(use, read))
+        if create := _resolve(self.create_skill, CreateSkill, TOOL_CALL):
+            tools.append(self._create_skill_factory(access, create))
+        if update := _resolve(self.update_skill, UpdateSkill, TOOL_CALL):
+            tools.append(self._update_skill_factory(access, update))
+        return tools
 
     def _menu_factory(self, params: BaseToolParam, render: Callable[[], str]) -> Callable[..., Any]:
         """Name and document *render*.
@@ -277,6 +321,56 @@ class SkillTool(ToolCard):
         use_skill.__doc__ = params.format_docstring(cleandoc(use_skill.__doc__ or ""))
         return use_skill
 
+    def _create_skill_factory(
+        self, access: LibraryAccess, params: CreateSkill
+    ) -> Callable[..., Any]:
+        def create_skill(name: str, description: str, content: str, applies_to: list[str]) -> str:
+            return answer(
+                "create_skill",
+                lambda: self._create(access, name, description, content, applies_to),
+                WRITE_FAILED,
+            )
+
+        def create_common_skill(name: str, description: str, content: str) -> str:
+            return create_skill(name, description, content, [])
+
+        tool: Callable[..., Any] = create_common_skill
+        docstring = CREATE_DOCSTRING
+        if access.condition_names:
+            tool = create_skill
+            docstring += f"\n    {access.applies_to_line('skill')}"
+        tool.__name__ = "create_skill"
+        tool.__doc__ = params.format_docstring(docstring)
+        return tool
+
+    def _update_skill_factory(
+        self, access: LibraryAccess, params: UpdateSkill
+    ) -> Callable[..., Any]:
+        def update_skill(name: str, edits: list[SkillEdit], description: str | None = None) -> str:
+            """Correct or complete one of your skills.
+
+            Open the skill first. All the edits are saved, or none. A skill shared with everyone
+            is not changed: your user gets their own version of it.
+
+            Args:
+                name: The skill's name, exactly as the list spells it.
+                edits: Changes to the content, each applied to the result of the one before.
+                    old_string is copied exactly from the skill and must be there only once,
+                    unless replace_all is true. An empty list changes the description only.
+                description: The new description. Leave it out to keep the current one.
+            """
+
+            def update() -> str:
+                try:
+                    return self._update(access, name, edits, description)
+                except (RecordChangedError, NameTakenError):  # another agent or the user wrote it
+                    return self._update(access, name, edits, description)
+
+            return answer("update_skill", update, WRITE_FAILED)
+
+        update_skill.__doc__ = params.format_docstring(cleandoc(update_skill.__doc__ or ""))
+        return update_skill
+
     # --- What the store holds ---
 
     def _select(self, access: LibraryAccess) -> SkillsState:
@@ -285,13 +379,77 @@ class SkillTool(ToolCard):
             access.library.select_skills(caller.author.user_id, caller.match, limit=self.max_skills)
         )
 
-    def _read(self, access: LibraryAccess, name: str) -> str:
+    def _named(self, access: LibraryAccess, name: str) -> list[SkillSummary]:
         caller = access.caller
-        found = access.library.select_skills(caller.author.user_id, caller.match, limit=None).skills
-        for skill in found:
-            if skill.name == name:
-                record = cast(SkillRecord, access.library.get(skill.id, caller))
-                return f"{record.name}\n\n{record.content}"
-        names = ", ".join(skill.name for skill in found[: self.max_skills])
+        return access.library.skills_named(caller.author.user_id, caller.match, name)
+
+    def _open(self, access: LibraryAccess, name: str) -> SkillRecord:
+        if found := self._named(access, name):
+            return cast(SkillRecord, access.library.get(found[0].id, access.caller))
+        names = ", ".join(skill.name for skill in self._select(access).skills)
         known = f"Your skills: {names}." if names else "You have none."
         raise RetriableError(f"No skill is named '{name}'. {known}")
+
+    def _read(self, access: LibraryAccess, name: str) -> str:
+        record = self._open(access, name)
+        return f"{record.name}\n\n{record.content}"
+
+    def _create(
+        self,
+        access: LibraryAccess,
+        name: str,
+        description: str,
+        content: str,
+        applies_to: list[str],
+    ) -> str:
+        name = name.strip()
+        scope = access.scope(applies_to)
+        where = describe_scope(scope)
+        if any(skill.scope == scope for skill in self._named(access, name)):
+            raise RetriableError(
+                f"A skill named '{name}' already applies to: {where}. Change that skill instead, "
+                "or choose another name."
+            )
+        author = access.caller.author
+        skill = SkillRecord(
+            owner=author.user_id,
+            author=author,
+            scope=scope,
+            name=name,
+            description=description,
+            content=content,
+        )
+        created = access.library.create(skill, access.caller)
+
+        done = f"Created '{name}'. It applies to: {where}."
+        opened, *hidden = self._named(access, name)
+        if opened.id != created.id:
+            return (
+                f"{done} Here, use_skill still opens the more precise one, which applies to: "
+                f"{describe_scope(opened.scope)}."
+            )
+        if hidden:
+            return f"{done} It hides the one that applies to: {describe_scope(hidden[0].scope)}."
+        return done
+
+    def _update(
+        self, access: LibraryAccess, name: str, edits: list[SkillEdit], description: str | None
+    ) -> str:
+        current = self._open(access, name)
+        changes = {"content": apply_edits(current.content, edits)}
+        if description is not None:
+            changes["description"] = description.strip()
+        new = current.model_copy(update=changes)
+        if new == current:
+            return f"Nothing to change: '{name}' already reads like this."
+
+        if current.owner == SHARED_SCOPE:
+            own = new.model_copy(update={"owner": access.caller.author.user_id})
+            access.library.create(own, access.caller)
+            done = f"Saved your user's own version of the shared skill '{name}'."
+        else:
+            access.library.update(new, access.caller, expected_version=current.version)
+            done = f"Updated '{name}'."
+        done = f"{done} It applies to: {describe_scope(current.scope)}."
+        changed = difference(current.content, new.content)
+        return f"{done}\n{changed}" if changed else done

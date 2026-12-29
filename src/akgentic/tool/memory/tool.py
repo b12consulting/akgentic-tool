@@ -25,11 +25,12 @@ from akgentic.tool.core import (
 )
 from akgentic.tool.core.observer import ToolObserver
 from akgentic.tool.errors import RetriableError
-from akgentic.tool.library import MemoryRecord, RecordNotFoundError, Scope
+from akgentic.tool.library import MemoryRecord, RecordNotFoundError
 from akgentic.tool.library.cards import (
     LibraryAccess,
     ScopeId,
     answer,
+    describe_scope,
     log_failure,
     open_library,
     quoted,
@@ -37,7 +38,7 @@ from akgentic.tool.library.cards import (
 )
 from akgentic.tool.library.library import MAX_TEXT
 
-from .state import MemoriesState, MemoryRow, left_out_line, scope_names
+from .state import MemoriesState, MemoryRow, left_out_line
 
 STORE_FAILED = (
     "The memory store does not answer. Nothing was read, and a change may not have been saved. "
@@ -165,9 +166,9 @@ class MemoryTool(ToolCard):
         ) -> str:
             return _answer("remember", lambda: self._save(access, text, None, tag, replaces))
 
-        tool: Callable[..., Any] = remember if self._scope_names() else remember_everywhere
+        tool: Callable[..., Any] = remember if access.condition_names else remember_everywhere
         tool.__name__ = "remember"
-        tool.__doc__ = params.format_docstring(self._remember_docstring())
+        tool.__doc__ = params.format_docstring(self._remember_docstring(access))
         return tool
 
     def _forget_factory(self, access: LibraryAccess, params: Forget) -> Callable[..., Any]:
@@ -230,7 +231,7 @@ class MemoryTool(ToolCard):
         """Create or replace a memory. ``None`` keeps what the replaced one has."""
         changes: dict[str, object] = {"text": text}
         if applies_to is not None:
-            changes["scope"] = self._scope(access, applies_to)
+            changes["scope"] = access.scope(applies_to)
         if cleaned := _clean_tag(tag or ""):
             self._check_tag(cleaned)
             changes["tag"] = cleaned
@@ -239,7 +240,7 @@ class MemoryTool(ToolCard):
             author = access.caller.author
             blank = MemoryRecord(owner=author.user_id, author=author, text=text)
             saved = access.library.create(blank.model_copy(update=changes), access.caller)
-            return f"Saved as [{saved.id}]. It applies to: {_applies_to(saved.scope)}."
+            return f"Saved as [{saved.id}]. It applies to: {describe_scope(saved.scope)}."
 
         current = access.library.get(replaces, access.caller)
         if not isinstance(current, MemoryRecord):
@@ -247,7 +248,7 @@ class MemoryTool(ToolCard):
         new = access.library.update(
             current.model_copy(update=changes), access.caller, expected_version=current.version
         )
-        before, now = _applies_to(current.scope), _applies_to(new.scope)
+        before, now = describe_scope(current.scope), describe_scope(new.scope)
         answer = f"Replaced [{new.id}]. It applies to: {now}."
         return answer if now == before else f"{answer} Before: {before}."
 
@@ -255,34 +256,12 @@ class MemoryTool(ToolCard):
         access.library.delete(record_id, access.caller)
         return f"Forgotten [{record_id}]. Your user can restore it."
 
-    def _scope(self, access: LibraryAccess, applies_to: list[str]) -> Scope:
-        """Turn the names the model gives into conditions, with the team's values."""
-        names = set(applies_to)
-        scope_ids = names.intersection(self.scope_ids)
-        if not names.issubset(self._scope_names()) or len(scope_ids) > 1:
-            raise RetriableError(f"applies_to accepts {self._applies_to_rule()}.")
-        keys = self.scope_metadata_keys
-        depth = max((keys.index(name) + 1 for name in names - scope_ids), default=0)
-        return Scope(scope_id=next(iter(scope_ids), ""), metadata=access.metadata[:depth])
-
     def _check_tag(self, tag: str) -> None:
         if not self.allow_new_tags and tag not in self.tags:
             allowed = f"Allowed: {quoted(self.tags)}." if self.tags else "Leave the tag out."
             raise RetriableError(f"The tag '{tag}' is not allowed. {allowed}")
 
     # --- What the model is told ---
-
-    def _scope_names(self) -> list[str]:
-        return [*self.scope_ids, *self.scope_metadata_keys]
-
-    def _applies_to_rule(self) -> str:
-        parts = []
-        if self.scope_ids:
-            parts.append(f"at most one of {quoted(self.scope_ids)}")
-        if keys := self.scope_metadata_keys:
-            order = ", where a later one includes those before it" if len(keys) > 1 else ""
-            parts.append(f"one of {quoted(keys)}{order}")
-        return ", and ".join(parts)
 
     def _tag_rule(self) -> str:
         if self.allow_new_tags:
@@ -292,7 +271,7 @@ class MemoryTool(ToolCard):
             return f"An optional topic, one of {quoted(self.tags)}."
         return "Leave it out: no tag is allowed."
 
-    def _remember_docstring(self) -> str:
+    def _remember_docstring(self, access: LibraryAccess) -> str:
         """Built from the card only, so that the tool never changes during the agent's life."""
         lines = [
             "Save a short note that you will find again in later teams of the same user.",
@@ -305,13 +284,8 @@ class MemoryTool(ToolCard):
             "Args:",
             f"    text: The note, at most {MAX_TEXT} characters.",
         ]
-        if self._scope_names():
-            lines.append(
-                f"    applies_to: When the memory is loaded: {self._applies_to_rule()}. An empty "
-                "list means always. If in doubt, choose the most precise: a memory that is too "
-                "precise is only missing elsewhere, one that is too broad can show one client's "
-                "data to another."
-            )
+        if access.condition_names:
+            lines.append(f"    {access.applies_to_line('memory')}")
         return "\n".join(
             [
                 *lines,
@@ -324,10 +298,6 @@ class MemoryTool(ToolCard):
 
 def _answer(operation: str, act: Callable[[], str]) -> str:
     return answer(operation, act, STORE_FAILED)
-
-
-def _applies_to(scope: Scope) -> str:
-    return ", ".join(scope_names(scope)) or "always"
 
 
 def _clean_tag(tag: str) -> str:

@@ -337,10 +337,10 @@ def test_applies_to_is_required_when_the_card_has_a_scope() -> None:
     assert schema["required"] == ["text", "applies_to"]
     assert "default" not in schema["properties"]["applies_to"]
     assert schema["properties"]["applies_to"]["description"] == (
-        "When the memory is loaded: at most one of 'support', 'sales', and one of 'customer', "
-        "'case', where a later one includes those before it. An empty list means always. If in "
-        "doubt, choose the most precise: a memory that is too precise is only missing elsewhere, "
-        "one that is too broad can show one client's data to another."
+        "When the memory applies: at most one of 'support', 'sales', and at most one of "
+        "'customer', 'case', where a later one includes those before it. An empty list means "
+        "always. If in doubt, choose the most precise: a memory that is too precise is only "
+        "missing elsewhere, one that is too broad can show one client's data to another."
     )
 
 
@@ -393,7 +393,7 @@ def test_applies_to_becomes_conditions_with_the_teams_values(
 
 @pytest.mark.parametrize("applies_to", [["acme"], ["support", "sales"], ["support", "typo"]])
 def test_a_wrong_condition_is_refused(store: LibraryStore, applies_to: list[str]) -> None:
-    with pytest.raises(ModelRetry, match="'support', 'sales', and one of 'customer', 'case'"):
+    with pytest.raises(ModelRetry, match="'sales', and at most one of 'customer', 'case'"):
         Bound(**SCOPED).tools["remember"]("A fact", applies_to)
 
     assert _all(store) == []

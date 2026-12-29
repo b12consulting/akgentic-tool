@@ -1,6 +1,6 @@
 # SkillTool
 
-Lets an agent know which skills it has, and open one when it needs it. The skills live in the
+Lets an agent know which skills it has, open one when it needs it, and improve them. The skills live in the
 library store that the host registers (`akgentic.tool.library`), so a new or corrected skill reaches
 running teams without changing their configuration.
 
@@ -17,6 +17,8 @@ SkillTool(scope_ids=["support"], scope_metadata_keys=["customer", "case"])
 | `max_skills` | `30` | How many are listed at most: the most precise first, then the most recent |
 | `skills` | `True` | The list: its header on `SYSTEM_PROMPT`, the skills on `LLM_CONTEXT`, and the command `/skills` |
 | `use_skill` | `True` | Tool: open a skill |
+| `create_skill` | `False` | Tool: save a new skill for the user |
+| `update_skill` | `False` | Tool: correct a skill |
 | `param` | `True` | The card's own list, see [below](#a-list-in-the-card). `False` switches the card off |
 
 The list holds names and descriptions only. It is sent once at the end of the conversation, then only
@@ -39,11 +41,26 @@ When a skill changes, the agent's next turn tells it to open the skill again.
 - **Metadata is read when the agent starts.** A declared key without a value stops the agent from
   starting.
 
+## Writing skills
+
+`create_skill` and `update_skill` are off by default, because a skill saved without a condition
+reaches all of the user's teams. They write the user's own skills only.
+
+- **The agent chooses where a new skill applies** with `applies_to`: at most one scope id, and at
+  most one metadata key, whose value comes from the team. A card without a scope has no such argument.
+- **A name already used under the same conditions is refused.** Under other conditions it is accepted,
+  and the answer says which of the two skills is opened.
+- **A shared skill is never changed.** Updating one saves the user's own version, with the same name
+  and conditions.
+- **An edit quotes the text exactly.** It is refused when the text is absent, or is there several times
+  without `replace_all`. All the edits are saved, or none.
+- When someone else changes the skill at the same time, the edits are tried once on the new version.
+
 ## When the store is missing or fails
 
 - **Without a registered store, the card offers nothing** and logs one warning.
-- When the store fails, the agent keeps the list it already read, and `use_skill` answers that
-  nothing was read. The log names the type of the error only.
+- When the store fails, the agent keeps the list it already read. `use_skill` answers that nothing
+  was read, and the other tools that the change may not have been saved. The log names the type of the error only.
 
 ## Why the header is an order
 

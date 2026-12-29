@@ -33,8 +33,8 @@ stays valid.
 
 ## Where a memory applies
 
-The agent chooses with `applies_to`: at most one scope id, and one metadata key. It gives the key,
-and the value comes from the team. A card without a scope has no such argument.
+The agent chooses with `applies_to`: at most one scope id, and at most one metadata key. It gives
+the key, and the value comes from the team. A card without a scope has no such argument.
 
 - **A memory saved without a condition reaches all of the user's teams.**
 - **Copying a configuration copies its scope ids,** so the teams of both share their records.

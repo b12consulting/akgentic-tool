@@ -44,7 +44,8 @@ def test_each_kind_of_change() -> None:
         "- report — A report.\n"
         "Changed. If you have opened one, open it again before you use it:\n"
         "- refund — Who approves.\n"
-        "No longer in the list, do not use them any more: escalation\n"
+        "No longer in the list. Open one again before you use it, and stop using it if it does not "
+        "open: escalation\n"
         "Not listed, over the limit: 5 more."
     )
 
@@ -65,7 +66,8 @@ def test_a_change_says_only_what_differs() -> None:
 
     assert _state(left_out=4).render_delta(before) == (
         "**Your skills** have changed.\n"
-        "No longer in the list, do not use them any more: refund, escalation"
+        "No longer in the list. Open one again before you use it, and stop using it if it does not "
+        "open: refund, escalation"
     )
     assert _state(REFUND, ESCALATION).render_delta(before) == (
         "**Your skills** have changed.\nNot listed, over the limit: 0 more."

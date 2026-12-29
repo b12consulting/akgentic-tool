@@ -73,10 +73,21 @@ class Library:
             memories=loaded, left_out=len(ranked) - len(loaded), other_tags=sorted(others)
         )
 
-    def select_skills(
-        self, user_id: str, match: ScopeMatch, *, limit: int | None
-    ) -> SkillSelection:
-        """Return the skills an agent sees: one per name, best first. ``None`` is no limit."""
+    def select_skills(self, user_id: str, match: ScopeMatch, *, limit: int) -> SkillSelection:
+        """Return the skills an agent sees: one per name, best first."""
+        by_name: dict[str, SkillSummary] = {}
+        for skill in self._find_skills(user_id, match):
+            by_name.setdefault(skill.name, skill)
+        ranked = sorted(by_name.values(), key=_load_order, reverse=True)
+        listed = ranked[:limit]
+        return SkillSelection(skills=listed, left_out=len(ranked) - len(listed))
+
+    def skills_named(self, user_id: str, match: ScopeMatch, name: str) -> list[SkillSummary]:
+        """Return every skill of this name that an agent meets, the one it opens first."""
+        return [skill for skill in self._find_skills(user_id, match) if skill.name == name]
+
+    def _find_skills(self, user_id: str, match: ScopeMatch) -> list[SkillSummary]:
+        """Return the skills an agent meets. The first of each name hides the others."""
         _refuse_shared_user(user_id)
 
         def priority(skill: SkillSummary) -> tuple[tuple[bool, bool, int], bool, int]:
@@ -85,12 +96,7 @@ class Library:
             return _precision(skill.scope), skill.owner != SHARED_SCOPE, -position
 
         found = self._store.find_skills(owners=[user_id, SHARED_SCOPE], match=match)
-        by_name: dict[str, SkillSummary] = {}
-        for skill in sorted(found, key=priority, reverse=True):
-            by_name.setdefault(skill.name, skill)
-        ranked = sorted(by_name.values(), key=_load_order, reverse=True)
-        listed = ranked[:limit]
-        return SkillSelection(skills=listed, left_out=len(ranked) - len(listed))
+        return sorted(found, key=priority, reverse=True)
 
     # --- Reading ---
 
