@@ -23,6 +23,8 @@ from ._records import name_taken, read_record, read_summary
 _MEMORIES = "memories"
 _SKILLS = "skills"
 _VERSIONS = "versions"
+# The C loader is 15 times faster, and every agent turn reads all the files.
+_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 class YamlLibraryStore:
@@ -141,7 +143,7 @@ def _read[R](path: Path, parse: Callable[[dict[str, object]], R]) -> R | None:
         payload = path.read_bytes()
     except FileNotFoundError:
         return None
-    return parse(yaml.safe_load(payload))
+    return parse(yaml.load(payload, Loader=_LOADER))
 
 
 def _read_all[R](folder: Path, parse: Callable[[dict[str, object]], R]) -> list[R]:
