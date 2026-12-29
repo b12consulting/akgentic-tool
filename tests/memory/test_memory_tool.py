@@ -287,6 +287,22 @@ def test_the_agent_reads_the_selected_memories_then_the_changes(store: LibrarySt
     assert "At acme" not in second
 
 
+def test_a_later_team_finds_what_was_saved_under_each_condition(store: LibraryStore) -> None:
+    fields = {**SCOPED, "tags": ["style"], "allow_new_tags": True}
+    remember = Bound(**fields).tools["remember"]
+    for tag in ("style", "family"):
+        for applies_to in ([], ["sales"], ["customer"], ["case"], ["support", "case"]):
+            remember(f"A {tag} fact", applies_to, tag=tag)
+        store.insert(make_memory("At contoso", scope=make_scope(customer="contoso"), tag=tag))
+
+    later = Bound(**fields)
+    listed, recalled = later.turn(), later.tools["recall"]("family")
+
+    assert listed is not None
+    assert listed.count("A style fact") == recalled.count("A family fact") == 5
+    assert "At contoso" not in listed + recalled
+
+
 def test_what_the_limit_and_the_tags_leave_out(store: LibraryStore) -> None:
     for text, tag in (("a", "style"), ("b", None), ("c", "family")):
         store.insert(make_memory(text, tag=tag))
