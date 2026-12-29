@@ -431,7 +431,7 @@ class GetPlanningTask(BaseToolParam):
     expose: set[Channels] = {TOOL_CALL, COMMAND}      # LLM + programmatic
 ```
 
-`BaseToolParam.instructions` appends runtime guidance to a tool's docstring without modifying
+`BaseToolParam.instructions` adds runtime guidance to a tool's description without modifying
 source — useful for injecting team-specific constraints at configuration time.
 
 ## Migration: moved import paths

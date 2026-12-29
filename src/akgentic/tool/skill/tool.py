@@ -9,7 +9,6 @@ compaction the model opens the skill again.
 from __future__ import annotations
 
 from collections.abc import Callable
-from inspect import cleandoc
 from typing import Any, cast
 
 from pydantic import Field, PrivateAttr, model_validator
@@ -318,7 +317,7 @@ class SkillTool(ToolCard):
             """
             return read(name)
 
-        use_skill.__doc__ = params.format_docstring(cleandoc(use_skill.__doc__ or ""))
+        use_skill.__doc__ = params.format_docstring(use_skill.__doc__)
         return use_skill
 
     def _create_skill_factory(
@@ -350,7 +349,8 @@ class SkillTool(ToolCard):
             """Correct or complete one of your skills.
 
             Open the skill first. All the edits are saved, or none. A skill shared with everyone
-            is not changed: your user gets their own version of it.
+            is not changed: your user gets their own version of it. The change applies wherever
+            the skill does, so leave out what concerns one client only.
 
             Args:
                 name: The skill's name, exactly as the list spells it.
@@ -368,7 +368,7 @@ class SkillTool(ToolCard):
 
             return answer("update_skill", update, WRITE_FAILED)
 
-        update_skill.__doc__ = params.format_docstring(cleandoc(update_skill.__doc__ or ""))
+        update_skill.__doc__ = params.format_docstring(update_skill.__doc__)
         return update_skill
 
     # --- What the store holds ---

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from inspect import cleandoc
 from typing import Any, cast
 
 from pydantic import Field, PrivateAttr
@@ -69,18 +68,6 @@ class CancelNotification(BaseToolParam):
     """Cancel one of your own pending notifications — on both channels by default."""
 
     expose: set[Channels] = {TOOL_CALL, COMMAND}
-
-
-def _with_instructions(params: BaseToolParam, doc: str | None) -> str | None:
-    """Append *params*' instructions to *doc*, keeping the docstring parseable.
-
-    ``format_docstring`` appends a flush-left block, and the schema builder
-    parses the result with griffe, which dedents only when every line past the
-    first shares one margin. Appending to a still-indented docstring therefore
-    leaves the ``Args:`` section unparsed and every parameter undescribed —
-    ``cleandoc`` first is what keeps the two compatible.
-    """
-    return params.format_docstring(cleandoc(doc) if doc else doc)
 
 
 def _owner_marker(entry: PendingNotification, show_owner: bool) -> str:
@@ -285,11 +272,10 @@ class NotificationTool(ToolCard):
         # one margin — a flush-left line appended to an indented docstring leaves
         # the Args section unparsed and both parameters undescribed.
         #
-        # The order is load-bearing. Substituting first keeps that dedent intact;
-        # appending first would both re-break it and feed user-supplied
-        # `instructions` to str.format, where a single brace raises.
+        # The order is load-bearing: adding the instructions first would feed them to
+        # str.format, where a single brace raises.
         substituted = (register_notification.__doc__ or "").format(max_delay=max_delay)
-        register_notification.__doc__ = _with_instructions(params, substituted)
+        register_notification.__doc__ = params.format_docstring(substituted)
         return register_notification
 
     def _pending_factory(self, params: PendingNotifications) -> Callable[..., Any]:
@@ -321,7 +307,7 @@ class NotificationTool(ToolCard):
             ]
             return "\n".join(["Pending notifications:", *lines])
 
-        pending_notification.__doc__ = _with_instructions(params, pending_notification.__doc__)
+        pending_notification.__doc__ = params.format_docstring(pending_notification.__doc__)
         return pending_notification
 
     def _cancel_factory(self, params: CancelNotification) -> Callable[..., Any]:
@@ -350,5 +336,5 @@ class NotificationTool(ToolCard):
                 )
             return f"Notification {notification_id} cancelled."
 
-        cancel_notification.__doc__ = _with_instructions(params, cancel_notification.__doc__)
+        cancel_notification.__doc__ = params.format_docstring(cancel_notification.__doc__)
         return cancel_notification

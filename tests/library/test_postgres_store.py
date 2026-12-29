@@ -31,6 +31,14 @@ def test_the_script_needs_its_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     assert main() == 2
 
 
+def test_the_script_reports_a_database_that_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_VAR, "postgresql://user@127.0.0.1:1/db")
+
+    assert main() == 1
+
+
 def test_the_script_refuses_another_scheme_without_printing_it(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],

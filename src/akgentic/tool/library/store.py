@@ -66,7 +66,7 @@ def register_library_store(store: LibraryStore) -> None:
 
 
 def unregister_library_store() -> None:
-    """Forget the store of this process. For tests."""
+    """Forget the store of this process."""
     global _store
     _store = None
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from inspect import cleandoc
 from typing import Annotated, Any
 
 from pydantic import Field, PrivateAttr, StringConstraints, model_validator
@@ -180,7 +179,7 @@ class MemoryTool(ToolCard):
             """
             return _answer("forget", lambda: self._delete(access, id))
 
-        forget.__doc__ = params.format_docstring(cleandoc(forget.__doc__ or ""))
+        forget.__doc__ = params.format_docstring(forget.__doc__)
         return forget
 
     def _recall_factory(self, access: LibraryAccess) -> Callable[..., Any]:
