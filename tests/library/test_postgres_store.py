@@ -31,24 +31,14 @@ def test_the_script_needs_its_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     assert main() == 2
 
 
-@pytest.mark.parametrize(
-    ("dsn", "code"),
-    [
-        pytest.param("postgres://user:s3cret@localhost/db", 2, id="other-scheme"),
-        pytest.param("postgresql://user:s3cret%@localhost/db", 1, id="malformed"),
-        pytest.param("postgresql://user:a@s3cret@localhost/db", 1, id="unescaped-at"),
-    ],
-)
-def test_the_script_never_prints_the_password(
-    dsn: str,
-    code: int,
+def test_the_script_refuses_another_scheme_without_printing_it(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setenv(ENV_VAR, dsn)
+    monkeypatch.setenv(ENV_VAR, "postgres://user:s3cret@localhost/db")
 
-    assert main() == code
+    assert main() == 2
 
     output = capfd.readouterr()
     assert ENV_VAR in caplog.text

@@ -4,7 +4,8 @@ The database is the one of ``DB_CONN_STRING_PERSISTENCE``, as for the scripts of
 the sibling packages. Running it again changes nothing.
 
 Exit codes: 0 on success, 2 when the variable is unset or does not start with
-``postgresql://``, 1 on any other failure.
+``postgresql://``, 1 on any other failure. The password in the variable must be
+percent-encoded: the driver's errors quote part of a string it misreads.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> int:
-    """Create the tables, and return the exit code. The value is never logged."""
+    """Create the tables, and return the exit code."""
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s"
     )
@@ -31,23 +32,9 @@ def main() -> int:
         return 2
 
     try:
-        from psycopg import ProgrammingError
-        from psycopg.conninfo import conninfo_to_dict
-
         from akgentic.tool.library.backends.postgres import init_db
     except ImportError as error:
         logger.error('%s. Install with: pip install "akgentic-tool[postgres]"', error)
-        return 1
-
-    # The driver's messages quote the value too: all of it when it does not parse, and the
-    # host, which starts with the end of the password when that contains an unescaped "@".
-    try:
-        conninfo_to_dict(dsn)
-        valid = dsn.count("@") <= 1
-    except ProgrammingError:
-        valid = False
-    if not valid:
-        logger.error("%s is not valid. Is its password percent-encoded?", _ENV_VAR)
         return 1
 
     try:

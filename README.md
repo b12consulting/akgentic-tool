@@ -1663,6 +1663,8 @@ the script again changes nothing:
 DB_CONN_STRING_PERSISTENCE="postgresql://..." python -m akgentic.tool.scripts.init_db
 ```
 
+Percent-encode the special characters of the password: `@` becomes `%40`, `%` becomes `%25`.
+
 On Mongo, the store creates its indexes itself.
 
 ## Development
