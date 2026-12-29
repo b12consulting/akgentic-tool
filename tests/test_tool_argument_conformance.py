@@ -187,6 +187,9 @@ WIRING: dict[str, _Wiring] = {
 
 CONFIGURATIONS = ("default", "maximal")
 
+INSTRUCTIONS = "Be brief."
+"""Given to every capability by the build named ``instructed``, otherwise the maximal one."""
+
 
 def _capability_params(card_cls: type[ToolCard]) -> Iterator[tuple[str, type[BaseToolParam]]]:
     """Every ``<Param> | bool`` capability field of *card_cls*."""
@@ -215,8 +218,12 @@ def _build_tools(
     """The ``TOOL_CALL`` tools exactly as the agent receives them: wrapped for retries."""
     wiring = WIRING[card_cls.__name__]
     kwargs: dict[str, object] = dict(wiring.card_kwargs)
-    if configuration == "maximal":
-        kwargs.update(_maximal_fields(card_cls, wiring))
+    if configuration != "default":
+        fields = _maximal_fields(card_cls, wiring)
+        if configuration == "instructed":
+            for params in fields.values():
+                params.instructions = INSTRUCTIONS
+        kwargs.update(fields)
     card = card_cls(**kwargs)
     observer = wiring.observer(stack)
     # Cards hold their observer weakly: the stack keeps it alive until the test ends.
@@ -404,6 +411,20 @@ def test_a_request_list_never_validates(
         if _validates(tool, {**valid, "messages": [_REQUEST]}):
             failures.append(f"{tool.name}: payload (b) — a request list beside {valid} validated")
     assert not failures, "\n".join(failures)
+
+
+@pytest.mark.parametrize("card_cls", DISCOVERED_CARDS, ids=lambda cls: cls.__name__)
+def test_the_instructions_of_a_capability_reach_the_model(
+    card_cls: type[ToolCard], stack: ExitStack
+) -> None:
+    """In the tool's description, not only in its docstring, and the arguments keep theirs."""
+    for fn in _build_tools(card_cls, "instructed", stack):
+        if INSTRUCTIONS in (fn.__doc__ or ""):
+            tool: Tool[None] = Tool(fn)
+            assert INSTRUCTIONS in (tool.tool_def.description or ""), tool.name
+            if "Args:" in (fn.__doc__ or ""):
+                arguments = tool.tool_def.parameters_json_schema["properties"].values()
+                assert any("description" in argument for argument in arguments), tool.name
 
 
 def _open_object(schema: JsonSchema) -> str | None:

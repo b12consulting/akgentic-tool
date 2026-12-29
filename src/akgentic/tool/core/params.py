@@ -1,5 +1,7 @@
 """Base capability parameter model and the ``ParamModel | bool`` resolver."""
 
+import re
+from inspect import cleandoc
 from typing import TypeVar
 
 from pydantic import field_serializer
@@ -9,6 +11,8 @@ from akgentic.core.utils import SerializableBaseModel
 from .channels import TOOL_CALL, Channels
 
 T = TypeVar("T", bound="BaseToolParam")
+
+_FIRST_SECTION = re.compile(r"\n\n(?=(?:Args|Returns|Raises):\n)")
 
 
 def _resolve(value: "T | bool", cls: "type[T]", channel: Channels | None = None) -> "T | None":
@@ -73,10 +77,10 @@ class BaseToolParam(SerializableBaseModel):
     """
 
     instructions: str | None = None
-    """Additional instructions appended to the default tool docstring.
+    """Additional instructions for the default tool docstring.
 
-    When set, the factory appends these instructions to the built-in docstring
-    under a structured header. When ``None``, only the default docstring is used.
+    When set, the factory adds these instructions to the description of the built-in
+    docstring under a structured header. When ``None``, only the default docstring is used.
     """
 
     expose: set[Channels] = {TOOL_CALL}
@@ -101,6 +105,9 @@ class BaseToolParam(SerializableBaseModel):
     def format_docstring(self, original: str | None) -> str | None:
         """Format the tool docstring with optional additional instructions.
 
+        They go before the first section, such as ``Args:``. The model reads a description that
+        stops there.
+
         Args:
             original: The original docstring from the tool callable.
 
@@ -110,5 +117,6 @@ class BaseToolParam(SerializableBaseModel):
         if not self.instructions:
             return original
 
-        base_doc = original or ""
-        return f"{base_doc}\n\nAdditional Instructions:\n{self.instructions}"
+        description, *sections = _FIRST_SECTION.split(cleandoc(original or ""), maxsplit=1)
+        instructions = f"Additional Instructions:\n{self.instructions}"
+        return "\n\n".join([description, instructions, *sections])
