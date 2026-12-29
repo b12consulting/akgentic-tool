@@ -405,10 +405,12 @@ class SkillTool(ToolCard):
         name = name.strip()
         scope = access.scope(applies_to)
         where = describe_scope(scope)
-        if any(skill.scope == scope for skill in self._named(access, name)):
+        named = self._named(access, name)
+        if any(skill.scope == scope for skill in named):
+            # ``update_skill`` changes the first one only.
+            advice = "Change that skill instead, or choose" if named[0].scope == scope else "Choose"
             raise RetriableError(
-                f"A skill named '{name}' already applies to: {where}. Change that skill instead, "
-                "or choose another name."
+                f"A skill named '{name}' already applies to: {where}. {advice} another name."
             )
         author = access.caller.author
         skill = SkillRecord(

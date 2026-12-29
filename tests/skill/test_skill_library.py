@@ -554,10 +554,8 @@ def test_a_name_used_under_the_same_conditions_is_refused(
 
     refusal = Bound(**SCOPED, **WRITING).refusal("refund ", *NEW, [], tool="create_skill")
 
-    assert refusal == (
-        "A skill named 'refund' already applies to: always. Change that skill instead, or choose "
-        "another name."
-    )
+    advice = "Choose" if hidden else "Change that skill instead, or choose"
+    assert refusal == (f"A skill named 'refund' already applies to: always. {advice} another name.")
     assert _skills(store, "alice", "_shared") == before
 
 
