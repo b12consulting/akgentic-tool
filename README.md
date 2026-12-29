@@ -1707,7 +1707,7 @@ src/akgentic/tool/
     │   edit.py               # EditMatcher (7-strategy), EditItem, substitute_edit —
     │   │                     #   search and replace over a text
     │   metadata_key.py       # join_metadata_key — the team's declared metadata values
-    │   │                     #   as one string
+    │   │                     #   as one string; join_metadata_pairs — the same, from pairs
     │   locks.py              # hold, atomic_write — the one file lock and the one safe write
     │   event.py              # ToolStateEvent, CommandArg, CommandDescriptor,
     │   │                     #   CommandsAnnouncedEvent — package-global contracts
@@ -1778,6 +1778,14 @@ src/akgentic/tool/
     │   __init__.py           # Public exports: SkillEntry, Skills, SkillTool
     │   └── tool.py           # SkillTool ToolCard + SkillEntry, Skills, MENU_HEADER;
     │                         #   no actor, no state
+    library/
+    │   __init__.py           # Public exports: Library, the records, the errors, the registration
+    │   models.py             # MemoryRecord, SkillRecord, Scope, ScopeMatch, Caller, selections
+    │   errors.py             # LibraryError and its subclasses, one per kind of refusal
+    │   store.py              # LibraryStore protocol, register / unregister / get
+    │   library.py            # Library — every rule: rights, limits, versions, selection
+    │   └── backends/
+    │       └── yaml.py       # YamlLibraryStore — one file per record, one lock for all writes
     mailbox/
     │   README.md           # MailboxTool reference — params, the signal contract, /stop
     │   __init__.py           # Public exports: the card, its params, the observer protocol

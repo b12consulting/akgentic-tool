@@ -36,6 +36,13 @@ def _encode_metadata_value(value: str) -> str:
     )
 
 
+def join_metadata_pairs(pairs: list[tuple[str, str]]) -> str:
+    """Join (key, value) pairs into the string of :func:`join_metadata_key`, unchecked."""
+    return _META_JOIN_SEP.join(
+        f"{key}{_META_PAIR_SEP}{_encode_metadata_value(value)}" for key, value in pairs
+    )
+
+
 def join_metadata_key(
     keys: list[str], metadata: SerializableBaseModel | None, *, setting: str
 ) -> str:
@@ -78,7 +85,7 @@ def join_metadata_key(
     if metadata is None:
         raise ValueError(f"{setting} {ordered!r} were declared, but the team carries no metadata")
     declared = type(metadata).model_fields
-    pairs: list[str] = []
+    pairs: list[tuple[str, str]] = []
     for key in ordered:
         if key not in declared:
             raise ValueError(
@@ -87,5 +94,5 @@ def join_metadata_key(
         value = getattr(metadata, key)
         if value is None or str(value) == "":
             raise ValueError(f"the team's metadata carries no value for {key!r}")
-        pairs.append(f"{key}{_META_PAIR_SEP}{_encode_metadata_value(str(value))}")
-    return _META_JOIN_SEP.join(pairs)
+        pairs.append((key, str(value)))
+    return join_metadata_pairs(pairs)

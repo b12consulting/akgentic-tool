@@ -51,6 +51,7 @@ DOMAIN_PACKAGES: frozenset[str] = frozenset(
         "metadata",
         "model",
         "skill",
+        "library",
     }
 )
 
@@ -140,6 +141,18 @@ def _domain_of(module: str) -> str | None:
         return None
     head = module.removeprefix(_TOOL_PREFIX).split(".")[0]
     return head if head in DOMAIN_PACKAGES else None
+
+
+def test_the_library_imports_no_other_domain_package() -> None:
+    """The cards of several domains use ``library/``, so it may name none of them."""
+    library_dir = TOOL_DIR / "library"
+    imported = {
+        module
+        for path in library_dir.rglob("*.py")
+        for module in _imported_modules(path, library_dir)
+    }
+    assert "akgentic.tool.core.locks" in imported
+    assert {_domain_of(module) for module in imported} == {None, "library"}
 
 
 def test_core_modules_import_no_domain_package() -> None:
