@@ -100,6 +100,16 @@ class Library:
 
     # --- Reading ---
 
+    def list_memories(self, user_id: str) -> list[MemoryRecord]:
+        """Return the user's memories, those an agent hid included."""
+        _refuse_shared_user(user_id)
+        return self._store.find_memories(owners=[user_id])
+
+    def list_skills(self, user_id: str) -> list[SkillSummary]:
+        """Return the user's skills and every shared one."""
+        _refuse_shared_user(user_id)
+        return self._store.find_skills(owners=[user_id, SHARED_SCOPE])
+
     def get(self, record_id: uuid.UUID, caller: Caller) -> AnyRecord:
         """Return a record of the caller, or a shared one. An agent must meet its conditions."""
         user_id = caller.author.user_id

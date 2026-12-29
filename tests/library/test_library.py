@@ -121,6 +121,19 @@ def test_own_and_shared_records_are_readable(
         assert library.get(record.id, caller) == record
 
 
+def test_a_user_lists_their_records_and_the_shared_skills(
+    library: Library, store: LibraryStore
+) -> None:
+    hidden = make_memory("b", deleted_at=datetime.now(UTC))
+    memories = [make_memory("a", scope=make_scope("support", customer="acme")), hidden]
+    skills = [make_skill(scope=make_scope(customer="acme")), make_skill(owner=SHARED_SCOPE)]
+    for record in (*memories, *skills, make_memory(owner="bob"), make_skill(owner="bob")):
+        store.insert(record)
+
+    assert {memory.id for memory in library.list_memories("alice")} == {m.id for m in memories}
+    assert {skill.id for skill in library.list_skills("alice")} == {s.id for s in skills}
+
+
 @pytest.mark.parametrize("caller", CALLERS.values(), ids=CALLERS.keys())
 def test_everyone_creates_and_updates_their_own_records(library: Library, caller: Caller) -> None:
     for record in (make_memory(), make_skill()):
@@ -273,6 +286,8 @@ def test_the_shared_scope_is_not_a_user(library: Library, store: LibraryStore) -
         lambda: library.restore(shared.id, 1, caller, expected_version=1),
         lambda: library.select_memories(SHARED_SCOPE, ScopeMatch(), tags=[], limit=1),
         lambda: library.select_skills(SHARED_SCOPE, ScopeMatch(), limit=1),
+        lambda: library.list_memories(SHARED_SCOPE),
+        lambda: library.list_skills(SHARED_SCOPE),
     ]
     for call in calls:
         with pytest.raises(NotAllowedError):
