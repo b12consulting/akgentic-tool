@@ -1,76 +1,57 @@
-"""``SkillTool``: the menu in the frozen prefix, the bodies on demand.
+"""``SkillTool``: the agent knows the list of its skills, and opens one when it needs it.
 
-Domain guidance — a refund procedure, an escalation policy, a report playbook — has
-nowhere to live but an agent's backstory, so **every agent pays for every playbook on
-every turn**, and the instructions that matter for the turn compete with seven that do
-not. This card splits one library by size and volatility: the **menu** (small,
-immutable) goes into the frozen system prefix, the **bodies** (large, optional) arrive
-at the tail on demand as ordinary tool returns (ADR-039).
-
-Four properties are load-bearing, and each is a review rejection if weakened:
-
-* **``use_skill`` returns the body as its tool result.** The model asked because it
-  needs the body for the answer it is composing; anything that arrives on the next turn
-  arrives too late. Returning an acknowledgement — "the refund-policy skill is now
-  loaded" — reads correct and is ADR-039's rejected Alternative C.
-* **The card is stateless.** No loaded set, no baseline, no re-delivery, and no private
-  attribute of its own. A tool return is already durable context and already
-  event-sourced by the runtime, so a card tracking a parallel copy could only drift from
-  it. Re-calling ``use_skill`` on the same name simply returns the body again — there is
-  no "already loaded" case to special-case, and after a compaction the repeat call is
-  exactly the intended recovery.
-* **The obligation lives in ``MENU_HEADER``, and only there does it work.** A menu the
-  model is free to ignore is paid for in the prefix on every turn and returns nothing,
-  and no event records that a skill was skipped. Measured, one variable at a time: with
-  an informational header, a manager asked for a report searched, fetched and wrote it
-  without opening ``write-report`` -- and rewriting ``use_skill``'s description to demand
-  the call did not change that. Making the *header* imperative did, on the original
-  description, unedited. The prefix is where the model decides how to do the work; a
-  tool description is read once it has already decided to reach for a tool, which is
-  after the decision the obligation was meant to change. Soften the header and the
-  skipping returns, whatever the description says.
-* **The menu lives in the frozen prefix, and that is the recovery path.** After a
-  restart or a fold the model can always re-call ``use_skill`` because the menu survives
-  everything. A menu at the tail would be one compaction away from an agent that no
-  longer knows its skills exist.
-
-Skill bodies are operator-written catalog data, so nothing here runs one through
-``str.format``: a body containing a brace would raise, or worse, resolve an attribute.
-This card renders no templates.
+The skills come from the library store, or from the card's own list when it has one.
+``use_skill`` returns the content itself, because the model needs it for the answer it is
+writing. The card does not record what was opened: the conversation holds it, and after a
+compaction the model opens the skill again.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from inspect import cleandoc
-from typing import Any
+from typing import Any, cast
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from akgentic.core.utils import SerializableBaseModel
 from akgentic.tool.core import (
     COMMAND,
+    LLM_CONTEXT,
     SYSTEM_PROMPT,
     TOOL_CALL,
     BaseToolParam,
     Channels,
+    ContextState,
     ToolCard,
     _resolve,
 )
+from akgentic.tool.core.observer import ToolObserver
 from akgentic.tool.errors import RetriableError
+from akgentic.tool.library import SkillRecord
+from akgentic.tool.library.cards import (
+    LibraryAccess,
+    ScopeId,
+    answer,
+    log_failure,
+    open_library,
+    refuse_repeated_names,
+)
+
+from .state import SkillsState
 
 MENU_HEADER = (
     "**Skills available to you.** Call use_skill(name) before producing work of a kind "
     "named below, even when you already know how. Match on the act, not the topic."
 )
-"""The lines that tell the model the library exists, how to open it, and that it must.
-
-Informational phrasing here fails in a way that is invisible: the model reads a menu it
-is never obliged to open, answers from its own defaults, and nothing in the run says a
-skill was skipped. The obligation has to sit in the frozen prefix, where the model
-decides *how* to do the work, and not only in ``use_skill``'s description, which it
-reads once it has already decided to reach for a tool.
+"""Imperative, and in the system prompt. Measured: with an informational header, or with the
+obligation in ``use_skill``'s description only, the model does the work without opening a skill.
 """
+
+STORE_FAILED = (
+    "The skill library does not answer, so nothing was read. Continue without it, and do not try "
+    "again now."
+)
 
 
 class SkillEntry(SerializableBaseModel):
@@ -128,97 +109,153 @@ class Skills(BaseToolParam):
 
 
 def _render_menu(params: Skills) -> str:
-    """Render the menu: the header, then one ``name — description`` line per entry.
-
-    Reads ``name`` and ``description`` only, never ``content`` — which is what makes the
-    prefix cost O(skills) rather than O(content) by construction rather than by care.
-
-    Args:
-        params: The configured library.
-
-    Returns:
-        The rendered menu, or ``""`` when the library is empty — an empty library has
-        nothing to advertise, and a header alone would advertise nothing.
-    """
-    if not params.skills:
-        return ""
     lines = [MENU_HEADER]
     lines.extend(f"{entry.name} — {entry.description}" for entry in params.skills)
     return "\n".join(lines)
 
 
+def _read_entry(params: Skills, name: str) -> str:
+    entries = {entry.name: entry for entry in params.skills}
+    if name not in entries:
+        raise RetriableError(f"Unknown skill '{name}'. Available skills: {', '.join(entries)}.")
+    return f"{name}\n\n{entries[name].content}"
+
+
+class SkillMenu(BaseToolParam):
+    """The list of skills: its header in the system prompt, the list in the agent's context,
+    and the command ``/skills``.
+    """
+
+    expose: set[Channels] = {SYSTEM_PROMPT, LLM_CONTEXT, COMMAND}
+
+
+class UseSkill(BaseToolParam):
+    """Open a skill."""
+
+
 class SkillTool(ToolCard):
-    """A library of skills: the menu in the prefix, the bodies on demand.
+    """The skills of a team's user, and those shared with everyone.
 
     Attributes:
-        param: The one capability. ``True`` — the default — enables it with an empty
-            library, which contributes an empty menu and a ``use_skill`` that knows no
-            names: harmless, and the shape an operator sees before configuring anything.
-            A ``Skills`` instance supplies the entries and may narrow the channels.
-            ``False`` removes the capability entirely.
+        scope_ids: The scope ids whose skills this agent sees.
+        scope_metadata_keys: The team's metadata fields, from general to precise.
+        max_skills: How many skills are listed at most, the most precise first.
+        skills: The list the agent reads.
+        use_skill: Open a skill, listed or not.
+        param: The card's own list. When it is not empty, the store and the fields above are
+            not used. ``False`` switches the card off.
     """
+
+    scope_ids: list[ScopeId] = []
+    scope_metadata_keys: list[str] = []
+    max_skills: int = Field(default=30, ge=1)
+
+    skills: SkillMenu | bool = True
+    use_skill: UseSkill | bool = True
 
     param: Skills | bool = True
 
-    def get_system_prompts(self) -> list[Callable[..., Any]]:
-        """Return the menu callable when the prompt channel is exposed."""
-        if params := _resolve(self.param, Skills, SYSTEM_PROMPT):
-            return [self._menu_factory(params)]
-        return []
+    _access: LibraryAccess | None = PrivateAttr(default=None)
 
-    def get_tools(self) -> list[Callable[..., Any]]:
-        """Return ``use_skill`` when the tool channel is exposed."""
-        if params := _resolve(self.param, Skills, TOOL_CALL):
-            return [self._use_skill_factory(params)]
-        return []
+    @model_validator(mode="after")
+    def _reject_repeated_names(self) -> SkillTool:
+        refuse_repeated_names(self.scope_ids, self.scope_metadata_keys)
+        return self
+
+    def observer(self, observer: ToolObserver) -> SkillTool:
+        """Attach the observer, and open the library unless the card has its own list."""
+        super().observer(observer)
+        self._access = None  # a refused binding leaves nothing behind
+        if self._own_list() is None:
+            self._access = open_library(
+                "SkillTool",
+                observer,
+                scope_ids=self.scope_ids,
+                metadata_keys=self.scope_metadata_keys,
+            )
+        return self
+
+    def _own_list(self) -> Skills | None:
+        """Return what the card uses instead of the store: its list, or nothing if it is off."""
+        if self.param is False:
+            return Skills(expose=set())
+        return self.param if isinstance(self.param, Skills) and self.param.skills else None
+
+    # --- What the card offers ---
+
+    def get_system_prompts(self) -> list[Callable[..., Any]]:
+        """Return the header of the list. It is empty without a store."""
+        if own := self._own_list():
+            exposed = SYSTEM_PROMPT in own.expose
+            return [self._menu_factory(own, lambda: _render_menu(own))] if exposed else []
+        params = _resolve(self.skills, SkillMenu, SYSTEM_PROMPT)
+        header = MENU_HEADER if self._access else ""
+        return [self._menu_factory(params, lambda: header)] if params else []
+
+    def get_context_states(self) -> list[Callable[[], ContextState | None]]:
+        """Return the list of skills, for the agent's context."""
+        access = self._access
+        if access is None or not _resolve(self.skills, SkillMenu, LLM_CONTEXT):
+            return []
+
+        def skills() -> ContextState | None:
+            try:
+                return self._select(access)
+            except Exception as error:
+                log_failure("skills", error)
+                return None
+
+        return [skills]
 
     def get_commands(self) -> dict[type[BaseToolParam], Callable[..., Any]]:
-        """Return ``skills`` when the command channel is exposed."""
-        if params := _resolve(self.param, Skills, COMMAND):
-            return {Skills: self._menu_factory(params)}
-        return {}
+        """Return ``skills``, which shows a person the same list."""
+        if own := self._own_list():
+            exposed = COMMAND in own.expose
+            return {Skills: self._menu_factory(own, lambda: _render_menu(own))} if exposed else {}
+        access = self._access
+        params = _resolve(self.skills, SkillMenu, COMMAND)
+        if access is None or params is None:
+            return {}
 
-    def _menu_factory(self, params: Skills) -> Callable[..., Any]:
-        """Create the menu callable for one channel.
+        def render() -> str:
+            return self._select(access).render_full() or "No skills."
 
-        The prompt and the command share this one renderer, which is what makes the
-        command show exactly what the agent was given. Nothing observer-shaped is
-        captured: this card reads only its own configuration, so a closure outlives its
-        agent without pinning it (ADR-030).
+        return {
+            SkillMenu: self._menu_factory(params, lambda: answer("skills", render, STORE_FAILED))
+        }
 
-        Args:
-            params: The configured library.
+    def get_tools(self) -> list[Callable[..., Any]]:
+        """Return ``use_skill``."""
+        if own := self._own_list():
+            exposed = TOOL_CALL in own.expose
+            return [self._use_skill_factory(own, lambda n: _read_entry(own, n))] if exposed else []
+        access = self._access
+        params = _resolve(self.use_skill, UseSkill, TOOL_CALL)
+        if access is None or params is None:
+            return []
 
-        Returns:
-            A zero-argument callable named ``skills``.
+        def read(name: str) -> str:
+            return answer("use_skill", lambda: self._read(access, name), STORE_FAILED)
+
+        return [self._use_skill_factory(params, read)]
+
+    def _menu_factory(self, params: BaseToolParam, render: Callable[[], str]) -> Callable[..., Any]:
+        """Name and document *render*.
+
+        pydantic-ai saves the ``__qualname__`` of ``skills`` in the history, and uses it to
+        fill the prompt when a team is resumed. Do not rename or move either function.
         """
 
         def skills() -> str:
-            """List the skills available, one line each.
-
-            Returns:
-                The menu — a header line, then one ``name — description`` line per
-                skill — or an empty string when no skills are configured.
-            """
-            return _render_menu(params)
+            """List the skills available, one line each."""
+            return render()
 
         skills.__doc__ = params.format_docstring(skills.__doc__)
         return skills
 
-    def _use_skill_factory(self, params: Skills) -> Callable[..., Any]:
-        """Create the ``use_skill`` callable.
-
-        The lookup is built once, at bind time, off entries whose names are already
-        unique by validation.
-
-        Args:
-            params: The configured library.
-
-        Returns:
-            A callable named ``use_skill`` taking the skill's name.
-        """
-        entries = {entry.name: entry for entry in params.skills}
-
+    def _use_skill_factory(
+        self, params: BaseToolParam, read: Callable[[str], str]
+    ) -> Callable[..., Any]:
         def use_skill(name: str) -> str:
             """Load a skill's full instructions.
 
@@ -235,16 +272,26 @@ class SkillTool(ToolCard):
                 RetriableError: If no skill goes by that name. The message lists the
                     names that do.
             """
-            entry = entries.get(name)
-            if entry is None:
-                available = ", ".join(entries) if entries else "none — no skills are configured"
-                raise RetriableError(f"Unknown skill '{name}'. Available skills: {available}.")
-            return f"{entry.name}\n\n{entry.content}"
+            return read(name)
 
-        # ``format_docstring`` appends a flush-left block, and the schema builder parses
-        # the result with griffe, which dedents only when every line past the first
-        # shares one margin. Appending to a still-indented docstring leaves the ``Args:``
-        # section unparsed and ``name`` undescribed — ``cleandoc`` first is what keeps
-        # the two compatible.
         use_skill.__doc__ = params.format_docstring(cleandoc(use_skill.__doc__ or ""))
         return use_skill
+
+    # --- What the store holds ---
+
+    def _select(self, access: LibraryAccess) -> SkillsState:
+        caller = access.caller
+        return SkillsState.of(
+            access.library.select_skills(caller.author.user_id, caller.match, limit=self.max_skills)
+        )
+
+    def _read(self, access: LibraryAccess, name: str) -> str:
+        caller = access.caller
+        found = access.library.select_skills(caller.author.user_id, caller.match, limit=None).skills
+        for skill in found:
+            if skill.name == name:
+                record = cast(SkillRecord, access.library.get(skill.id, caller))
+                return f"{record.name}\n\n{record.content}"
+        names = ", ".join(skill.name for skill in found[: self.max_skills])
+        known = f"Your skills: {names}." if names else "You have none."
+        raise RetriableError(f"No skill is named '{name}'. {known}")

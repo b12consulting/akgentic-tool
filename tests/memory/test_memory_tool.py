@@ -9,18 +9,15 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
-from akgentic.core.orchestrator import Orchestrator
 from akgentic.core.utils import SerializableBaseModel
 from pydantic import ValidationError
 from pydantic_ai import ModelRetry, Tool
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 
-from akgentic.tool.core import ToolFactory, ToolState
+from akgentic.tool.core import ToolFactory
 from akgentic.tool.library import (
     LibraryStore,
     MemoryRecord,
@@ -30,32 +27,17 @@ from akgentic.tool.library import (
 from akgentic.tool.library.backends.yaml import YamlLibraryStore
 from akgentic.tool.memory import Forget, Memories, MemoryTool, Remember
 from akgentic.tool.memory.tool import STORE_FAILED
-from tests.library.conftest import make_memory, make_scope, make_skill
+from tests.library.conftest import (
+    MARKER,
+    Agent,
+    DownStore,
+    TeamMetadata,
+    make_memory,
+    make_scope,
+    make_skill,
+)
 
 SCOPED = {"scope_ids": ["support", "sales"], "scope_metadata_keys": ["customer", "case"]}
-MARKER = "s3cret-marker"
-
-
-class TeamMetadata(SerializableBaseModel):
-    customer: str | None = "acme"
-    case: int | None = 42
-
-
-class Agent:
-    """What the card needs of its agent. The orchestrator does not refer back to it."""
-
-    def __init__(self, metadata: SerializableBaseModel | None, user_id: str | None) -> None:
-        self.myAddress = SimpleNamespace(name="@Helper")  # noqa: N815 — protocol member name
-        self.orchestrator = SimpleNamespace(name="@Orchestrator")
-        self.team_id = uuid.uuid4()
-        self.user_id = user_id
-        self.state = SimpleNamespace(tool_state=ToolState())
-        proxy = Mock(spec=Orchestrator)
-        proxy.get_metadata.return_value = metadata
-        self.proxy_ask = Mock(return_value=proxy)
-        self.proxy_tell = Mock()
-
-    def notify_event(self, event: object) -> None: ...
 
 
 class Bound:
@@ -87,16 +69,6 @@ class Bound:
 
     def schema(self, tool: str) -> Mapping[str, Any]:
         return Tool(self.tools[tool]).tool_def.parameters_json_schema
-
-
-class DownStore:
-    """A store whose driver fails with a message that must not be repeated."""
-
-    def __getattr__(self, name: str) -> Callable[..., object]:
-        def call(*args: object, **kwargs: object) -> object:
-            raise ConnectionError(f"postgres://user:{MARKER}@host")
-
-        return call
 
 
 @pytest.fixture
@@ -190,9 +162,10 @@ def test_metadata_keys_need_an_orchestrator() -> None:
         MemoryTool(scope_metadata_keys=["customer"]).observer(agent)  # type: ignore[arg-type]
 
 
-def test_the_shared_scope_is_not_a_user() -> None:
-    with pytest.raises(ValueError, match="_shared"):
-        Bound(user_id="_shared")
+@pytest.mark.parametrize("user_id", ["", "_shared"])
+def test_a_wrong_user_id_is_refused(user_id: str) -> None:
+    with pytest.raises(ValueError, match=f"'{user_id}' is not a user"):
+        Bound(user_id=user_id)
 
 
 def test_the_metadata_is_read_only_when_keys_are_declared() -> None:
@@ -332,7 +305,7 @@ def test_a_failed_read_sends_nothing_and_loses_nothing(
         assert card.turn() is None
         damaged.unlink()
     else:
-        library = card.factory.tool_cards[0]._library  # type: ignore[attr-defined]
+        library = card.factory.tool_cards[0]._access.library  # type: ignore[attr-defined]
         library._store = DownStore()
         assert card.turn() is None
         library._store = store

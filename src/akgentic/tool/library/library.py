@@ -73,8 +73,10 @@ class Library:
             memories=loaded, left_out=len(ranked) - len(loaded), other_tags=sorted(others)
         )
 
-    def select_skills(self, user_id: str, match: ScopeMatch, *, limit: int) -> SkillSelection:
-        """Return the skills an agent sees: one per name, best first."""
+    def select_skills(
+        self, user_id: str, match: ScopeMatch, *, limit: int | None
+    ) -> SkillSelection:
+        """Return the skills an agent sees: one per name, best first. ``None`` is no limit."""
         _refuse_shared_user(user_id)
 
         def priority(skill: SkillSummary) -> tuple[tuple[bool, bool, int], bool, int]:

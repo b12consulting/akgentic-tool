@@ -1043,7 +1043,7 @@ are the index; the detail lives beside the module it documents.
 | `TeamTool` | `akgentic.tool.team` | Hire, fire, roster, role profiles, and who is busy right now | [README](src/akgentic/tool/team/README.md) |
 | `MetadataTool` | `akgentic.tool.metadata` | The team's business context, rendered once into every agent's prefix | [README](src/akgentic/tool/metadata/README.md) |
 | `NotificationTool` | `akgentic.tool.notification` | Delayed messages an agent schedules to itself | [README](src/akgentic/tool/notification/README.md) |
-| `SkillTool` | `akgentic.tool.skill` | A library of skills: the menu in the prefix, the bodies on demand | [README](src/akgentic/tool/skill/README.md) |
+| `SkillTool` | `akgentic.tool.skill` | The list of an agent's skills, and their content on demand | [README](src/akgentic/tool/skill/README.md) |
 | `MemoryTool` | `akgentic.tool.memory` | Short notes an agent finds again in its user's later teams | [README](src/akgentic/tool/memory/README.md) |
 | `MailboxTool` | `akgentic.tool.mailbox` | A signal naming one message in the agent's own mailbox, and the `/stop` cancel surface | [README](src/akgentic/tool/mailbox/README.md) |
 | `ModelTool` | `akgentic.tool.model` | The model roster listed, the switch between its entries, and the resulting selection persisted | [README](src/akgentic/tool/model/README.md) |
@@ -1377,64 +1377,24 @@ surface.
 
 ### SkillTool
 
-A library of domain guidance — a refund procedure, an escalation policy, a report playbook — split
-by size and volatility. The **menu** (one `name — description` line per skill) is small and
-immutable, so it goes into the frozen system prefix. The **bodies** are large and optional, so they
-arrive at the tail on demand, as ordinary tool returns. Without the split every agent pays for every
-playbook on every turn, and the instructions that matter for the turn compete with seven that do
-not.
+Skills that an agent opens when it needs them: a refund procedure, an escalation policy, a report
+playbook. The names and descriptions are in the agent's context and behind `/skills`, and only their
+changes are sent. `use_skill(name)` returns the content. It needs a library store registered by the
+host, and offers nothing without one.
 
 ```python
 from akgentic.tool import SkillTool
-from akgentic.tool.core import SYSTEM_PROMPT, TOOL_CALL
-from akgentic.tool.skill import SkillEntry, Skills
 
-REFUND = SkillEntry(
-    name="refund-policy",
-    description="How refunds are approved, and the thresholds that need a second signature.",
-    content="Refunds under 100 EUR are approved by the agent handling the case. …",
-)
-ESCALATION = SkillEntry(
-    name="escalation",
-    description="When to escalate to a human, and what the handover must contain.",
-    content="Escalate whenever the customer asks for a person, or after two failed fixes. …",
-)
-
-SkillTool(skills=Skills(skills=[REFUND, ESCALATION]))   # all three channels (default)
-
-SkillTool(skills=Skills(                                # prompt + tool only: no /skills command
-    skills=[REFUND, ESCALATION],
-    expose={SYSTEM_PROMPT, TOOL_CALL},
-))
-
-SkillTool(skills=False)                                 # capability removed entirely
+SkillTool()                                                # the skills without a condition
+SkillTool(scope_ids=["support"], scope_metadata_keys=["customer"])
+SkillTool(param=False)                                     # switched off
 ```
 
-**Three channels, each carrying what it is good at.** `SYSTEM_PROMPT` carries the menu — a header
-line, then one `name — description` line per skill. `TOOL_CALL` carries `use_skill(name)`.
-`COMMAND` registers `skills()`, the same menu rendered for a human, from the same renderer, so it is
-an honest answer to *what was this agent actually given?*
-
-**`use_skill` returns the body as its tool result, in the same turn** — `"{name}\n\n{content}"`, not
-an acknowledgement and not a next-turn delivery. The model asked because it needs the body for the
-answer it is composing, so anything arriving on the next turn arrives after the answer it was needed
-for. An unknown name raises `RetriableError` listing the available names, so the model corrects
-itself in-loop.
-
-**One loading rule.** A body lives in the conversation until a compaction or the sliding window
-drops it; after that the model re-calls `use_skill`. The menu is in the frozen prefix and survives
-that, which is why re-calling always works — a restart is **not** a special case. That placement is
-load-bearing rather than merely economical: a menu at the tail would be one compaction away from an
-agent that no longer knows its skills exist.
-
-The prefix cost is **O(skills), not O(content)** — only `name` and `description` are rendered, so
-body size is paid solely by the conversations that ask for it. The card holds **no state**: it keeps
-no loaded set, so calling `use_skill` on the same name again is the intended recovery rather than a
-redundancy to suppress.
+A card can still carry its own list, `SkillTool(param=Skills(skills=[...]))`. It then never reads the
+store.
 
 **[Full reference → `src/akgentic/tool/skill/README.md`](src/akgentic/tool/skill/README.md)** —
-every field of `SkillEntry` and `Skills` with what it costs, the menu quoted as rendered, the
-loading model, and the failure modes worth knowing.
+every field, which skill wins, what happens without a store, and why the header is an order.
 
 ### MemoryTool
 
@@ -1803,10 +1763,10 @@ src/akgentic/tool/
     │   └── tool.py           # NotificationTool ToolCard + RegisterNotification,
     │                         #   PendingNotifications, CancelNotification
     skill/
-    │   README.md           # SkillTool reference — the three channels, the loading model
-    │   __init__.py           # Public exports: SkillEntry, Skills, SkillTool
-    │   └── tool.py           # SkillTool ToolCard + SkillEntry, Skills, MENU_HEADER;
-    │                         #   no actor, no state
+    │   README.md           # SkillTool reference — conditions, failures, the header
+    │   __init__.py           # Public exports: SkillTool, SkillMenu, UseSkill, Skills, SkillEntry
+    │   state.py              # SkillRow, SkillsState — the list in the context + deltas
+    │   └── tool.py           # SkillTool ToolCard, MENU_HEADER; no actor
     memory/
     │   README.md           # MemoryTool reference — conditions, tags, failures
     │   __init__.py           # Public exports: MemoryTool, Memories, Remember, Forget
@@ -1818,6 +1778,7 @@ src/akgentic/tool/
     │   errors.py             # LibraryError and its subclasses, one per kind of refusal
     │   store.py              # LibraryStore protocol, register / unregister / get
     │   library.py            # Library — every rule: rights, limits, versions, selection
+    │   cards.py              # What MemoryTool and SkillTool share: the binding, the failures
     │   └── backends/
     │       _records.py       # What the backends share: a record as stored, and as read back
     │       yaml.py           # YamlLibraryStore — one file per record, one lock for all writes

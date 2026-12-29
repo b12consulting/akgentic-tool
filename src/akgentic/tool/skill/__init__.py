@@ -1,9 +1,11 @@
-"""A library of skills: the menu in the frozen prefix, the bodies on demand."""
+"""``SkillTool``: skills that an agent opens when it needs them."""
 
-from akgentic.tool.skill.tool import SkillEntry, Skills, SkillTool
+from akgentic.tool.skill.tool import SkillEntry, SkillMenu, Skills, SkillTool, UseSkill
 
 __all__ = [
     "SkillEntry",
+    "SkillMenu",
     "SkillTool",
     "Skills",
+    "UseSkill",
 ]

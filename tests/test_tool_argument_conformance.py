@@ -136,8 +136,8 @@ def _kg_observer(stack: ExitStack) -> object:
     return observer
 
 
-def _memory_observer(stack: ExitStack) -> object:
-    """Without a store the card offers no tool. This one is never read or written."""
+def _library_observer(stack: ExitStack) -> object:
+    """Without a store these cards offer no tool. This one is never read or written."""
     register_library_store(YamlLibraryStore(Path("unused")))
     stack.callback(unregister_library_store)
     return _permissive_observer(stack)
@@ -167,7 +167,7 @@ WIRING: dict[str, _Wiring] = {
         card_kwargs={"connection": MCPHTTPConnectionConfig(url="https://mcp.acme.example/mcp")}
     ),
     "MemoryTool": _Wiring(
-        observer=_memory_observer,
+        observer=_library_observer,
         card_kwargs={"scope_ids": ["support"], "tags": ["style"], "allow_new_tags": True},
     ),
     "MetadataTool": _Wiring(param_kwargs={RenderMetadata: {"template": "Customer {name}"}}),
@@ -177,7 +177,7 @@ WIRING: dict[str, _Wiring] = {
     "NotificationTool": _Wiring(card_kwargs={"message_class": FAKE_MESSAGE_PATH}),
     "PlanningTool": _Wiring(),
     "SearchTool": _Wiring(),
-    "SkillTool": _Wiring(),
+    "SkillTool": _Wiring(observer=_library_observer),
     "TeamTool": _Wiring(),
     "WorkspaceTool": _Wiring(
         observer=_workspace_observer, card_kwargs={"workspace_id": WORKSPACE_NAME}

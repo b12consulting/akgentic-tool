@@ -1,20 +1,26 @@
-"""The stores under test, and builders of records and callers."""
+"""The stores under test, builders of records and callers, and the agent of a card."""
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import docker
 import pytest
+from akgentic.core.orchestrator import Orchestrator
+from akgentic.core.utils import SerializableBaseModel
 from docker.errors import DockerException
 from nagra import Transaction
 from pymongo import MongoClient
 from testcontainers.mongodb import MongoDbContainer
 from testcontainers.postgres import PostgresContainer
 
+from akgentic.tool.core import ToolState
 from akgentic.tool.library import (
     Author,
     Caller,
@@ -109,3 +115,40 @@ def make_caller(
 ) -> Caller:
     author = Author(user_id=user_id, agent=agent)
     return Caller(author=author, is_admin=admin, match=match or ScopeMatch())
+
+
+# --- What the specs of the cards use ---
+
+MARKER = "s3cret-marker"
+
+
+class TeamMetadata(SerializableBaseModel):
+    customer: str | None = "acme"
+    case: int | None = 42
+
+
+class Agent:
+    """What the card needs of its agent. The orchestrator does not refer back to it."""
+
+    def __init__(self, metadata: SerializableBaseModel | None, user_id: str | None) -> None:
+        self.myAddress = SimpleNamespace(name="@Helper")  # noqa: N815 — protocol member name
+        self.orchestrator = SimpleNamespace(name="@Orchestrator")
+        self.team_id = uuid.uuid4()
+        self.user_id = user_id
+        self.state = SimpleNamespace(tool_state=ToolState())
+        proxy = Mock(spec=Orchestrator)
+        proxy.get_metadata.return_value = metadata
+        self.proxy_ask = Mock(return_value=proxy)
+        self.proxy_tell = Mock()
+
+    def notify_event(self, event: object) -> None: ...
+
+
+class DownStore:
+    """A store whose driver fails with a message that must not be repeated."""
+
+    def __getattr__(self, name: str) -> Callable[..., object]:
+        def call(*args: object, **kwargs: object) -> object:
+            raise ConnectionError(f"postgres://user:{MARKER}@host")
+
+        return call
