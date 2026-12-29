@@ -202,6 +202,24 @@ def test_a_taken_name_is_refused(store: LibraryStore) -> None:
     assert store.get(other.id) == other
 
 
+def test_one_of_two_concurrent_inserts_takes_the_name(store: LibraryStore) -> None:
+    with ThreadPoolExecutor(2) as pool:
+        for number in range(20):
+            start = Barrier(2)
+
+            def insert(skill: SkillRecord, start: Barrier = start) -> bool:
+                start.wait(timeout=10)
+                try:
+                    store.insert(skill)
+                except NameTakenError:
+                    return False
+                return True
+
+            twins = [make_skill(f"skill {number}") for _ in range(2)]
+
+            assert sorted(pool.map(insert, twins)) == [False, True]
+
+
 def test_two_common_skills_with_one_name_are_refused(store: LibraryStore) -> None:
     """No condition is a value like another, not a ``NULL`` that differs from itself."""
     store.insert(make_skill())

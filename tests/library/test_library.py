@@ -612,10 +612,13 @@ def test_twenty_earlier_versions_are_kept(library: Library, store: LibraryStore)
 # --- Deleting and restoring ---
 
 
-def test_an_agent_hides_a_memory_as_a_new_version(library: Library, store: LibraryStore) -> None:
+@pytest.mark.parametrize("caller", [AGENT, ADMIN_AGENT], ids=["agent", "admin-agent"])
+def test_an_agent_hides_a_memory_as_a_new_version(
+    library: Library, store: LibraryStore, caller: Caller
+) -> None:
     memory = library.create(make_memory(), USER)
 
-    library.delete(memory.id, AGENT)
+    library.delete(memory.id, caller)
 
     hidden = library.get(memory.id, USER)
     assert isinstance(hidden, MemoryRecord) and isinstance(memory, MemoryRecord)
@@ -626,28 +629,32 @@ def test_an_agent_hides_a_memory_as_a_new_version(library: Library, store: Libra
     assert (selection.memories, selection.left_out) == ([], 0)
 
 
+@pytest.mark.parametrize("caller", [USER, ADMIN], ids=["user", "admin"])
 @pytest.mark.parametrize("record", [make_memory(), make_skill()], ids=["memory", "skill"])
 def test_a_person_deletes_for_good(
-    library: Library, store: LibraryStore, record: MemoryRecord | SkillRecord
+    library: Library, store: LibraryStore, record: MemoryRecord | SkillRecord, caller: Caller
 ) -> None:
     created = library.create(record, USER)
     library.update(created, USER, expected_version=1)
 
-    library.delete(created.id, USER)
+    library.delete(created.id, caller)
 
     assert store.get(created.id) is None
     assert store.list_versions(created.id) == []
 
 
-def test_restore_writes_an_earlier_version_again(library: Library, store: LibraryStore) -> None:
+@pytest.mark.parametrize("caller", [USER, ADMIN], ids=["user", "admin"])
+def test_restore_writes_an_earlier_version_again(
+    library: Library, store: LibraryStore, caller: Caller
+) -> None:
     first = library.create(make_memory("first", tag="old", scope=make_scope("support")), AGENT)
     second = library.update(make_memory("second", id=first.id), AGENT, expected_version=1)
     library.delete(first.id, AGENT)
 
-    restored = library.restore(first.id, 1, USER, expected_version=3)
+    restored = library.restore(first.id, 1, caller, expected_version=3)
 
     assert restored == first.model_copy(
-        update={"version": 4, "author": USER.author, "updated_at": restored.updated_at}
+        update={"version": 4, "author": caller.author, "updated_at": restored.updated_at}
     )
     assert restored.updated_at > second.updated_at
     assert store.get(first.id) == restored
