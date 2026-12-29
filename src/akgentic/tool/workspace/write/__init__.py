@@ -48,13 +48,13 @@ from typing import TYPE_CHECKING, Any
 # below: the command registry resolves ``/workspace_write``'s annotations with
 # ``get_type_hints`` against this module's globals.
 from akgentic.tool.core.commands import RestOfLine
-from akgentic.tool.errors import RetriableError
 
 # Runtime import, not a ``TYPE_CHECKING`` one: ``EditItem`` appears in the
 # signature of ``workspace_multi_edit``, and pydantic-ai resolves a tool's
 # annotations with ``get_type_hints`` against the defining module's globals when
 # it builds the JSON schema.
-from akgentic.tool.workspace.edit import EditItem
+from akgentic.tool.core.edit import EditItem
+from akgentic.tool.errors import RetriableError
 from akgentic.tool.workspace.models import MutationOutcome, MutationStatus
 from akgentic.tool.workspace.write.params import (
     WorkspaceDelete,

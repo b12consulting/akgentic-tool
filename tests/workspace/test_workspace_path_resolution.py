@@ -1070,6 +1070,49 @@ class TestMetadataFailuresAlwaysRaise:
         with pytest.raises(ValueError, match="exceeds 255 bytes"):
             resolve(keys=["customer_id"], metadata=Metadata(customer_id="é" * 60))
 
+    @pytest.mark.parametrize(
+        ("keys", "metadata", "message"),
+        [
+            pytest.param(
+                ["customer_id"],
+                None,
+                "workspace_metadata_keys ['customer_id'] were declared, but the team "
+                "carries no metadata",
+                id="no-metadata",
+            ),
+            pytest.param(
+                ["custmoer_id"],
+                Metadata(customer_id="ACME"),
+                "workspace_metadata_keys names 'custmoer_id', which is not a field of Metadata",
+                id="unknown-key",
+            ),
+            pytest.param(
+                ["case_id"],
+                Metadata(case_id=None),
+                "the team's metadata carries no value for 'case_id'",
+                id="missing-value",
+            ),
+            pytest.param(
+                ["customer_id"],
+                Metadata(customer_id="A" * 300),
+                f"the metadata workspace name exceeds 255 bytes: 'customer_id-{'A' * 300}'",
+                id="too-long",
+            ),
+        ],
+    )
+    def test_each_refusal_reads_exactly_as_the_workspace_words_it(
+        self, keys: list[str], metadata: Metadata | None, message: str
+    ) -> None:
+        """Whole literals: the join is shared code, and the setting it names is the caller's.
+
+        The specs above match fragments, so a message naming another card's
+        setting would pass every one of them.
+        """
+        with pytest.raises(ValueError) as excinfo:
+            resolve(keys=keys, metadata=metadata)
+
+        assert str(excinfo.value) == message
+
 
 ##
 ## AC 8 — the two fields are mutually exclusive, at construction

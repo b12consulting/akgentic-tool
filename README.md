@@ -1704,6 +1704,10 @@ src/akgentic/tool/
     │   commands.py           # CommandRegistry
     │   context_update.py     # ContextUpdater — one Context update block per turn
     │   factory.py            # ToolFactory
+    │   edit.py               # EditMatcher (7-strategy), EditItem, substitute_edit —
+    │   │                     #   search and replace over a text
+    │   metadata_key.py       # join_metadata_key — the team's declared metadata values
+    │   │                     #   as one string
     │   locks.py              # hold, atomic_write — the one file lock and the one safe write
     │   event.py              # ToolStateEvent, CommandArg, CommandDescriptor,
     │   │                     #   CommandsAnnouncedEvent — package-global contracts
@@ -1812,7 +1816,7 @@ src/akgentic/tool/
         │                     #   the seeded .gitignore, graceful absence
         execution.py          # workspace_exec's models, budgets, and the one formatter
         │                     #   a finished run renders through
-        edit.py               # EditMatcher (7-strategy), FilePatch, parse_patch,
+        edit.py               # Line-ending helpers, FilePatch, parse_patch,
         │                     #   render_file_patch (hunk-context verified), HunkContextError
         readers.py            # DocumentReader (Pydantic BaseModel), TEXT_EXTENSIONS
         └── tool.py           # WorkspaceTool ToolCard

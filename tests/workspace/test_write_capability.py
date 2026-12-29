@@ -37,8 +37,8 @@ import pytest
 from akgentic.core.utils import deserialize_object, import_class, serialize
 
 from akgentic.tool.core import COMMAND, TOOL_CALL
+from akgentic.tool.core.edit import EditItem
 from akgentic.tool.workspace.card import WorkspaceTool
-from akgentic.tool.workspace.edit import EditItem
 from akgentic.tool.workspace.write import gate as gate_module
 
 # From where they are **defined**, never through ``card/params.py``'s re-export:

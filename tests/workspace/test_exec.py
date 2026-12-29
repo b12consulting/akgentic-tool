@@ -32,6 +32,7 @@ from pydantic import ValidationError
 
 import akgentic.tool.sandbox
 import akgentic.tool.sandbox.registry
+from akgentic.tool.core.edit import EditItem
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.sandbox.backend import (
     DEFAULT_BACKEND_TIMEOUT_S,
@@ -41,7 +42,6 @@ from akgentic.tool.sandbox.backend import (
 )
 from akgentic.tool.sandbox.docker import DockerBackend
 from akgentic.tool.workspace.actor import WorkspaceActor, workspace_actor_name
-from akgentic.tool.workspace.edit import EditItem
 from akgentic.tool.workspace.execution import (
     DEFAULT_EXEC_TIMEOUT_S,
     EXEC_REPORT_MARGIN_S,

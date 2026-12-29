@@ -22,7 +22,6 @@ import logging
 import os
 import re
 import shutil
-import string
 import time
 from pathlib import Path, PurePosixPath
 from typing import Protocol, runtime_checkable
@@ -31,6 +30,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from akgentic.core.utils.serializer import SerializableBaseModel
+from akgentic.tool.core.metadata_key import join_metadata_key
 from akgentic.tool.workspace.models import (
     GIT_DIR_SUFFIX,
     META_DIR_SUFFIX,
@@ -734,13 +734,6 @@ def permitted_shared_kinds() -> frozenset[str]:
 # mid-name, ``+``, ``=``, unicode — is a legal filename and goes in verbatim.
 _UNSAFE = re.compile(r"[/\\\x00]")
 
-# The metadata identifier's two separators, and the safe set that keeps them
-# unforgeable. Every character outside the set is percent-encoded, so neither
-# separator can occur inside a value.
-_META_PAIR_SEP = "-"
-_META_JOIN_SEP = "__"
-_META_SAFE = frozenset(string.ascii_letters + string.digits + ".")
-
 # The usual filesystem limit for a single name, in **bytes** rather than
 # characters: a multibyte value blows it well before 255 characters.
 _MAX_LEAF_BYTES = 255
@@ -982,35 +975,13 @@ def validate_workspace_id(workspace_id: str) -> str:
     return leaf_segment(workspace_id)
 
 
-def _encode_metadata_value(value: str) -> str:
-    """Percent-encode everything outside ``[A-Za-z0-9.]`` (ADR-048 Decision 3).
-
-    Hand-rolled, and it has to be. ``urllib.parse.quote`` cannot implement this:
-    its always-safe set is hard-coded as ``ascii_letters + digits + "_.-~"`` and
-    **no** argument — ``safe=""`` included — forces ``_``, ``-`` or ``~`` to
-    encode. Those are exactly the characters the separators are built from, so
-    ``quote`` would leave the join forgeable while looking like it solved the
-    problem: a ``customer_id`` of ``ACME__case_id-42`` under ``["customer_id"]``
-    would yield the same string as ``["customer_id", "case_id"]`` over ``ACME``
-    and ``42``, and two key sets would silently address one tree.
-    """
-    return "".join(
-        char
-        if char in _META_SAFE
-        else "".join(f"%{byte:02X}" for byte in char.encode("utf-8"))
-        for char in value
-    )
-
-
 def _metadata_leaf(keys: list[str], metadata: SerializableBaseModel | None) -> str:
-    """Join the declared keys into one segment: ``<key>-<enc(value)>__<key>-<enc(value)>``.
+    """The ``<leaf>`` of a metadata tree: the joined key, checked as a directory name.
 
-    **Keys stay in declaration order** (ADR-048 Decision 3). The declaration is a
-    *sequence*, not a set: it is an ordered refinement path whose first key is the
-    coarsest scope, so ``["customer_id", "case_id"]`` yields
-    ``customer_id-ACME__case_id-42`` and ``ls <scope>/_meta/`` groups a
-    customer's workspaces beside each other instead of scattering them under
-    whichever key happened to sort first.
+    The order, the encoding and the dedupe are :func:`join_metadata_key`'s. Since
+    keys stay in declaration order, ``ls <scope>/_meta/`` groups a customer's
+    workspaces beside each other instead of scattering them under whichever key
+    happened to sort first.
 
     The trade, stated so nobody reads it as a defect: two cards naming the same
     keys in **different orders** address **different** workspaces. Under the
@@ -1023,9 +994,6 @@ def _metadata_leaf(keys: list[str], metadata: SerializableBaseModel | None) -> s
     ``<scope>/_meta``, and a sibling cannot contain a sibling. The antichain is
     about one path *containing* another and is untouched here.
 
-    Duplicates are removed keeping the **first** occurrence, so a repeated key
-    adds no scope and names the tree it named once.
-
     Every failure below is a hard error, never a fallback to a user path. The
     reasons differ but the shape does not: each fallback would be a *silent*
     isolation failure, and the raise happens at team creation in front of the
@@ -1033,48 +1001,20 @@ def _metadata_leaf(keys: list[str], metadata: SerializableBaseModel | None) -> s
 
     Args:
         keys: The metadata fields the card declared. Non-empty.
-        metadata: The team's metadata — plain data, whose type this package
-            never learns.
+        metadata: The team's metadata.
 
     Returns:
         The joined leaf.
 
     Raises:
-        ValueError: If the team carries no metadata (falling back would silently
-            re-home the tree onto a path the card never declared), if a declared
-            key is not a field of the model (a typo must not resolve to a tree), if a
-            value is ``None`` or empty (``case_id-`` would be a real directory
-            shared by every team that left it blank), or if the joined leaf
-            exceeds 255 bytes (truncating collides, and a collision here is an
-            isolation failure that looks like success).
+        ValueError: Whatever :func:`join_metadata_key` refuses (falling back would
+            silently re-home the tree onto a path the card never declared), or if
+            the joined leaf exceeds 255 bytes (truncating collides, and a
+            collision here is an isolation failure that looks like success).
     """
-    # One ordered, deduped list, computed once and used by both the raise below
-    # and the join: two spellings of one rule is this module's own recurring
-    # defect one scale down. ``dict.fromkeys`` keeps the first occurrence, which
-    # is what makes the dedupe stable — ``set`` is what must not appear.
-    ordered = list(dict.fromkeys(keys))
-    if metadata is None:
-        raise ValueError(
-            f"workspace_metadata_keys {ordered!r} were declared, but the team "
-            "carries no metadata"
-        )
-    declared = type(metadata).model_fields
-    pairs: list[str] = []
-    for key in ordered:
-        if key not in declared:
-            raise ValueError(
-                f"workspace_metadata_keys names {key!r}, which is not a field of "
-                f"{type(metadata).__name__}"
-            )
-        value = getattr(metadata, key)
-        if value is None or str(value) == "":
-            raise ValueError(f"the team's metadata carries no value for {key!r}")
-        pairs.append(f"{key}{_META_PAIR_SEP}{_encode_metadata_value(str(value))}")
-    leaf = _META_JOIN_SEP.join(pairs)
+    leaf = join_metadata_key(keys, metadata, setting="workspace_metadata_keys")
     if len(leaf.encode("utf-8")) > _MAX_LEAF_BYTES:
-        raise ValueError(
-            f"the metadata workspace name exceeds {_MAX_LEAF_BYTES} bytes: {leaf!r}"
-        )
+        raise ValueError(f"the metadata workspace name exceeds {_MAX_LEAF_BYTES} bytes: {leaf!r}")
     return leaf
 
 
