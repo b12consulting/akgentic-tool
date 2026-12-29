@@ -358,6 +358,10 @@ def _metadata(*pairs: tuple[str, str]) -> Scope:
         {"scope": _metadata(("case", ""))},
         {"scope": _metadata(("case", "x" * 1020))},
         {"scope": _metadata(("case", "é" * 170))},
+        {"text": "a\x00b"},
+        {"tag": "a\ud800b"},
+        {"scope": _metadata(("case", "a\x00b"))},
+        {"scope": _metadata(("case", "a\udfffb"))},
     ],
     ids=lambda fields: str(fields)[:60],
 )
@@ -378,6 +382,11 @@ def test_a_memory_over_a_limit_is_refused(
         {"description": "a\rb"},
         {"content": " \n"},
         {"content": "x" * 20_001},
+        {"name": "a\x00b"},
+        {"description": "a\ud800b"},
+        {"content": "a\x00b"},
+        {"content": "a\udfffb"},
+        {"scope": _metadata(("case", "a\ud800b"))},
     ],
     ids=lambda fields: str(fields)[:30],
 )
@@ -402,6 +411,21 @@ def _assert_refused(
     assert len([*store.find_memories(owners=["alice"]), *store.find_skills(owners=["alice"])]) == 1
     assert store.get(stored.id) == stored
     assert store.list_versions(stored.id) == []
+
+
+def test_a_version_that_cannot_be_stored_is_not_restored(
+    library: Library, store: LibraryStore
+) -> None:
+    current = make_skill(version=2)
+    old = current.model_copy(update={"version": 1, "content": "a\x00b"})
+    store.insert(current)
+    store.save_version(old)
+
+    with pytest.raises(RuleRefusedError):
+        library.restore(current.id, 1, USER, expected_version=2)
+
+    assert store.get(current.id) == current
+    assert store.list_versions(current.id) == [old]
 
 
 @pytest.mark.parametrize("user_id", ["", "é" * 128], ids=["empty", "256-bytes"])

@@ -52,6 +52,7 @@ DOMAIN_PACKAGES: frozenset[str] = frozenset(
         "model",
         "skill",
         "library",
+        "scripts",
     }
 )
 

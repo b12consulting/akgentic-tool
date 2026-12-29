@@ -124,8 +124,12 @@ uv add "akgentic-tool[docs]"
 # Image resizing for workspace_view (Pillow)
 uv add "akgentic-tool[vision]"
 
+# The library of memories and skills in Mongo (pymongo) or Postgres (nagra + psycopg)
+uv add "akgentic-tool[mongo]"
+uv add "akgentic-tool[postgres]"
+
 # Everything
-uv add "akgentic-tool[vector_search,weaviate,qdrant,docs,vision]"
+uv add "akgentic-tool[vector_search,weaviate,qdrant,docs,vision,mongo,postgres]"
 ```
 
 ### As part of the framework bundle
@@ -1631,12 +1635,24 @@ what must not happen when the point is that the write does not land.
 | `qdrant` | `qdrant-client>=1.10.0` | Qdrant backend for the vector store |
 | `docs` | `markitdown[pdf,docx,xlsx,xls,pptx,outlook,az-doc-intel]>=0.1` | Binary file reading in `workspace_read`, including Document Intelligence OCR |
 | `vision` | `Pillow>=10.0` | Image resizing + sidecar cache in `workspace_view` |
+| `mongo` | `pymongo>=4.0.0` | `MongoLibraryStore`, the library in Mongo |
+| `postgres` | `nagra>=0.11`, `psycopg[binary,pool]>=3.1` | `PostgresLibraryStore`, the library in Postgres |
 
 No extra is required at import time. When one is absent the affected feature either falls
 back or fails with an actionable message: planning falls back to keyword-only search, image
 resizing is skipped with a one-time warning, workspace binary reads raise `ValueError` with
 an install hint, Qdrant validates its client dependency at card build time, and constructing a
-Weaviate backend without its client raises `ImportError` with installation instructions.
+Weaviate backend without its client raises `ImportError` with installation instructions. The
+modules `library.backends.mongo` and `library.backends.postgres` need their extra to be imported.
+
+On Postgres, create the library's tables once per database, before the server starts. Running
+the script again changes nothing:
+
+```bash
+DB_CONN_STRING_PERSISTENCE="postgresql://..." python -m akgentic.tool.scripts.init_db
+```
+
+On Mongo, the store creates its indexes itself.
 
 ## Development
 
@@ -1785,7 +1801,13 @@ src/akgentic/tool/
     │   store.py              # LibraryStore protocol, register / unregister / get
     │   library.py            # Library — every rule: rights, limits, versions, selection
     │   └── backends/
-    │       └── yaml.py       # YamlLibraryStore — one file per record, one lock for all writes
+    │       _records.py       # What the backends share: a record as stored, and as read back
+    │       yaml.py           # YamlLibraryStore — one file per record, one lock for all writes
+    │       mongo.py          # MongoLibraryStore [optional: mongo extra]
+    │       postgres.py       # PostgresLibraryStore, init_db [optional: postgres extra]
+    │       └── postgres_schema.toml # The three tables that init_db creates
+    scripts/
+    │   └── init_db.py        # python -m akgentic.tool.scripts.init_db — the library's tables
     mailbox/
     │   README.md           # MailboxTool reference — params, the signal contract, /stop
     │   __init__.py           # Public exports: the card, its params, the observer protocol

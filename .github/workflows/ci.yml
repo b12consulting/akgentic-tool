@@ -30,7 +30,7 @@ jobs:
       # akgentic-core resolves from PyPI under the floor in pyproject.toml.
       # All extras are listed so mypy can analyze their imports.
       - name: Install dependencies
-        run: uv pip install -e ".[dev,vector_search,weaviate,docs,vision]"
+        run: uv pip install -e ".[dev,vector_search,weaviate,docs,vision,mongo,postgres]"
 
       # --no-sync: run in the venv built above without re-resolving from a
       # lockfile (there is no project lockfile in this install model).

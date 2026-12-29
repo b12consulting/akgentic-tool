@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+import string
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -21,6 +23,7 @@ from akgentic.tool.library import (
     SkillRecord,
     SkillSummary,
 )
+from akgentic.tool.library.library import MAX_METADATA_KEY_BYTES, MAX_NAME, MAX_OWNER_BYTES
 from tests.library.conftest import make_memory, make_scope, make_skill
 
 TEXTS = [
@@ -36,6 +39,18 @@ TEXTS = [
     "\x85next\u2028line\ufeff",
     "word " * 100,
 ]
+
+
+class MemoryWithExtraField(MemoryRecord):
+    """A record written by a later version of the model."""
+
+    extra_field: str = "default"
+
+
+class SkillWithExtraField(SkillRecord):
+    """The same, for a skill."""
+
+    extra_field: str = "default"
 
 
 # --- Reading back ---
@@ -69,6 +84,35 @@ def test_every_field_reads_back(store: LibraryStore) -> None:
     store.insert(skill)
 
     assert store.get(memory.id) == memory
+    assert store.get(skill.id) == skill
+
+
+def test_a_field_added_later_is_kept(store: LibraryStore) -> None:
+    memory = MemoryWithExtraField(**dict(make_memory()), extra_field="sentinel")
+    skill = SkillWithExtraField(**dict(make_skill()), extra_field="sentinel")
+
+    for record in (memory, skill):
+        store.insert(record)
+        store.save_version(record)
+
+        # Equality includes the class.
+        assert store.get(record.id) == record
+        assert store.list_versions(record.id) == [record]
+
+
+def test_the_longest_skill_is_stored(store: LibraryStore) -> None:
+    """Random characters: Postgres compresses the others before it measures the index entry."""
+    letters = string.ascii_letters + string.digits
+    chosen = random.Random(74)
+    case = "".join(chosen.choices(letters, k=MAX_METADATA_KEY_BYTES - len("case-")))
+    skill = make_skill(
+        "".join(chr(chosen.randrange(0x20000, 0x2A000)) for _ in range(MAX_NAME)),
+        owner="".join(chosen.choices(letters, k=MAX_OWNER_BYTES)),
+        scope=make_scope("".join(chosen.choices(letters, k=128)), case=case),
+    )
+
+    store.insert(skill)
+
     assert store.get(skill.id) == skill
 
 
@@ -286,6 +330,22 @@ def test_saving_a_version_again_replaces_it(store: LibraryStore) -> None:
     store.save_version(replacement)
 
     assert store.list_versions(memory.id) == [replacement]
+
+
+def test_concurrent_saves_of_one_version_all_succeed(store: LibraryStore) -> None:
+    memory = make_memory()
+    with ThreadPoolExecutor(4) as pool:
+        for version in range(1, 21):
+            start = Barrier(4)
+            copy = memory.model_copy(update={"version": version})
+
+            def save(_: int, copy: MemoryRecord = copy, start: Barrier = start) -> None:
+                start.wait(timeout=10)
+                store.save_version(copy)
+
+            list(pool.map(save, range(4)))
+
+            assert len(store.list_versions(memory.id)) == version
 
 
 def test_removing_what_is_absent_does_nothing(store: LibraryStore) -> None:

@@ -1,0 +1,40 @@
+# The tables of PostgresLibraryStore, created by python -m akgentic.tool.scripts.init_db.
+# `data` holds the whole record. The other columns only serve to filter and to index.
+# Nagra turns each natural key into a unique index.
+
+[library_memories]
+primary_key = ""
+natural_key = ["id"]
+not_null = ["owner", "scope_id", "metadata_key", "version", "data"]
+
+[library_memories.columns]
+id = "uuid"
+owner = "str"
+scope_id = "str"
+metadata_key = "str"
+version = "int"
+data = "json"
+
+[library_skills]
+primary_key = "id"
+natural_key = ["owner", "scope_id", "metadata_key", "name"]
+not_null = ["version", "data"]
+
+[library_skills.columns]
+id = "uuid"
+owner = "str"
+scope_id = "str"
+metadata_key = "str"
+name = "str"
+version = "int"
+data = "json"
+
+[library_versions]
+primary_key = ""
+natural_key = ["record_id", "version"]
+not_null = ["data"]
+
+[library_versions.columns]
+record_id = "uuid"
+version = "int"
+data = "json"

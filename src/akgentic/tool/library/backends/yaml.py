@@ -9,18 +9,16 @@ from pathlib import Path
 
 import yaml
 
-from akgentic.core.utils.deserializer import deserialize_object
 from akgentic.tool.core.locks import LOCKS_DIR_NAME, atomic_write, hold
 
-from ..errors import NameTakenError
 from ..models import (
     AnyRecord,
     LibraryRecord,
     MemoryRecord,
     ScopeMatch,
-    SkillRecord,
     SkillSummary,
 )
+from ._records import name_taken, read_record, read_summary
 
 _MEMORIES = "memories"
 _SKILLS = "skills"
@@ -43,7 +41,7 @@ class YamlLibraryStore:
         """See ``LibraryStore``."""
         return [
             record
-            for record in _read_all(self._root / _MEMORIES, _record)
+            for record in _read_all(self._root / _MEMORIES, read_record)
             if isinstance(record, MemoryRecord) and _is_selected(record, owners, match)
         ]
 
@@ -51,14 +49,14 @@ class YamlLibraryStore:
         self, *, owners: list[str], match: ScopeMatch | None = None
     ) -> list[SkillSummary]:
         """See ``LibraryStore``."""
-        skills = _read_all(self._root / _SKILLS, _summary)
+        skills = _read_all(self._root / _SKILLS, read_summary)
         return [skill for skill in skills if _is_selected(skill, owners, match)]
 
     def get(self, record_id: uuid.UUID) -> AnyRecord | None:
         """See ``LibraryStore``."""
         name = f"{record_id}.yaml"
-        memory = _read(self._root / _MEMORIES / name, _record)
-        return memory or _read(self._root / _SKILLS / name, _record)
+        memory = _read(self._root / _MEMORIES / name, read_record)
+        return memory or _read(self._root / _SKILLS / name, read_record)
 
     def insert(self, record: AnyRecord) -> None:
         """See ``LibraryStore``."""
@@ -89,7 +87,7 @@ class YamlLibraryStore:
 
     def list_versions(self, record_id: uuid.UUID) -> list[AnyRecord]:
         """See ``LibraryStore``."""
-        versions = _read_all(self._versions(record_id), _record)
+        versions = _read_all(self._versions(record_id), read_record)
         return sorted(versions, key=lambda record: record.version, reverse=True)
 
     def remove_versions(self, record_id: uuid.UUID, *, keep: int = 0) -> None:
@@ -114,11 +112,9 @@ class YamlLibraryStore:
         """Refuse a skill whose owner, conditions and name are taken. The lock is held."""
         if isinstance(record, MemoryRecord):
             return
-        for other in _read_all(self._root / _SKILLS, _summary):
+        for other in _read_all(self._root / _SKILLS, read_summary):
             if other.id != record.id and _unique_key(other) == _unique_key(record):
-                raise NameTakenError(
-                    f"A skill named '{record.name}' already exists with the same conditions."
-                )
+                raise name_taken(record)
 
 
 def _raise(error: OSError) -> None:
@@ -152,17 +148,3 @@ def _read_all[R](folder: Path, parse: Callable[[dict[str, object]], R]) -> list[
     """Return the records in *folder*, without those removed since it was listed."""
     records = (_read(path, parse) for path in folder.glob("*.yaml"))
     return [record for record in records if record is not None]
-
-
-def _summary(data: dict[str, object]) -> SkillSummary:
-    """Drop the content, and the tag that would make this a full ``SkillRecord``."""
-    kept = {key: value for key, value in data.items() if key not in ("content", "__model__")}
-    return SkillSummary.model_validate(kept)
-
-
-def _record(data: dict[str, object]) -> AnyRecord:
-    """Return the class that the tag names. ``model_validate`` refuses a subclass here."""
-    record = deserialize_object(data)
-    if not isinstance(record, MemoryRecord | SkillRecord):
-        raise ValueError("The file holds neither a memory nor a skill.")
-    return record

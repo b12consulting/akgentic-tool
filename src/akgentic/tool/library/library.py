@@ -35,6 +35,8 @@ MAX_OWNER_BYTES = 255
 MAX_METADATA_KEY_BYTES = 1024
 
 _SCOPE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# NUL and lone surrogates. Postgres stores some of them, and then fails to read a list.
+_NOT_STORABLE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 class Library:
@@ -243,14 +245,20 @@ class Library:
 def _editable_fields(record: AnyRecord) -> dict[str, object]:
     """Return what a caller may change, cleaned. Nothing else is taken from their record."""
     if isinstance(record, MemoryRecord):
-        tag = _clean_tag(record.tag or "") or None
-        return {"scope": record.scope, "text": record.text.strip(), "tag": tag}
-    return {
-        "scope": record.scope,
-        "name": record.name.strip(),
-        "description": record.description.strip(),
-        "content": record.content,
-    }
+        texts = {"text": record.text.strip(), "tag": _clean_tag(record.tag or "") or None}
+    else:
+        texts = {
+            "name": record.name.strip(),
+            "description": record.description.strip(),
+            "content": record.content,
+        }
+    # Here and not with the other rules: encoding such a metadata value would fail first.
+    checked = [*texts.values(), *(item.value for item in record.scope.metadata)]
+    _require(
+        not any(_NOT_STORABLE.search(text) for text in checked if text),
+        "A text contains a character that cannot be stored.",
+    )
+    return {"scope": record.scope, **texts}
 
 
 def _clean_tag(tag: str) -> str:
