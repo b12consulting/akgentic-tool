@@ -33,6 +33,9 @@ When a skill changes, the agent's next turn tells it to open the skill again.
   value of the team, or both.
 - **When several skills have the same name, the most precise one wins:** both conditions, then
   metadata, then a scope id, then none. At the same level, the user's own wins over the shared one.
+- **Copying a configuration copies its scope ids,** so the teams of both see the same skills.
+- **Metadata keys go from general to precise, with the client first.** With `["case"]` alone, a skill
+  for case 42 reaches case 42 of every client.
 - **Metadata is read when the agent starts.** A declared key without a value stops the agent from
   starting.
 

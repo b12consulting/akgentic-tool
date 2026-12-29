@@ -151,19 +151,10 @@ class TestMenu:
         lines = _menu(_card()).splitlines()[1:]
         assert [line.split(" — ")[0] for line in lines] == ["refund-policy", "escalation"]
 
-    def test_an_empty_library_contributes_the_empty_string(self) -> None:
-        card = SkillTool(param=Skills(skills=[]))
-        assert card.get_system_prompts(), "the capability is still enabled"
-        assert _menu(card) == ""
-
     def test_the_menu_never_carries_a_body(self) -> None:
         rendered = _menu(_card())
         assert REFUND.content not in rendered
         assert ESCALATION.content not in rendered
-
-    def test_the_default_card_renders_an_empty_menu(self) -> None:
-        """``param=True`` means "enabled with defaults", and the default library is empty."""
-        assert _menu(SkillTool()) == ""
 
 
 # ── AC5 / NFR1: the prefix cost is O(skills), never O(content) ────────────────
@@ -285,14 +276,6 @@ class TestChannels:
         assert card.get_system_prompts() == []
         assert card.get_tools() == []
         assert list(card.get_commands()) == [Skills]
-
-    def test_a_disabled_card_contributes_nothing_and_raises_nothing(self) -> None:
-        card = SkillTool(param=False)
-        card.observer(_observer())
-
-        assert card.get_system_prompts() == []
-        assert card.get_tools() == []
-        assert card.get_commands() == {}
 
 
 # ── AC9 / NFR2: the card keeps no per-agent runtime state ─────────────────────

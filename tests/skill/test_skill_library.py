@@ -13,8 +13,17 @@ from typing import Any
 import pytest
 from akgentic.core.utils import SerializableBaseModel
 from pydantic import ValidationError
+from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.test import TestModel
 
 from akgentic.tool.core import TOOL_CALL, ToolFactory
 from akgentic.tool.library import (
@@ -205,13 +214,32 @@ def test_a_card_without_a_list_reads_the_store(store: LibraryStore, param: Skill
     assert card.has_command()
 
 
-@pytest.mark.parametrize("param", [True, OWN_LIST])
-def test_the_prompt_keeps_the_name_that_saved_conversations_hold(param: Skills | bool) -> None:
-    """pydantic-ai fills a saved prompt by this name. Under another one, a team resumed after
-    its host registers a store would never get the header."""
-    (prompt,) = SkillTool(param=param).get_system_prompts()
+@pytest.mark.parametrize(
+    ("param", "expected"),
+    [(True, MENU_HEADER), (OWN_LIST, f"{MENU_HEADER}\nown — Its own.")],
+    ids=["store", "own-list"],
+)
+@pytest.mark.asyncio
+async def test_a_team_saved_with_an_empty_prompt_gets_it_when_resumed(
+    param: Skills | bool, expected: str
+) -> None:
+    """pydantic-ai finds the function of a saved prompt by its name. Under another name, a team
+    resumed after its host registers a store would never get the header."""
+    empty = SystemPromptPart("", dynamic_ref="SkillTool._menu_factory.<locals>.skills")
+    saved = [
+        ModelRequest(parts=[empty, UserPromptPart("Hello")]),
+        ModelResponse(parts=[TextPart("Hello")]),
+    ]
+    agent = PydanticAgent(TestModel())
+    for prompt in Bound(param=param).factory.get_system_prompts():
+        agent.system_prompt(dynamic=True)(prompt)
 
-    assert prompt.__qualname__ == "SkillTool._menu_factory.<locals>.skills"
+    messages = (await agent.run("Again", message_history=saved)).all_messages()
+
+    prompts = [
+        part for message in messages for part in message.parts if part.part_kind == "system-prompt"
+    ]
+    assert [part.content for part in prompts] == [expected]
 
 
 def test_the_skills_can_be_switched_off_by_channel() -> None:
