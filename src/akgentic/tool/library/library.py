@@ -108,8 +108,10 @@ class Library:
         return record
 
     def list_versions(self, record_id: uuid.UUID, caller: Caller) -> list[AnyRecord]:
-        """Return the earlier versions, newest first."""
-        return self._earlier_versions(self.get(record_id, caller))
+        """Return the earlier versions, newest first. A shared record's need an administrator."""
+        record = self.get(record_id, caller)
+        _check_may_write(record.owner, caller)
+        return self._earlier_versions(record)
 
     # --- Writing ---
 
@@ -311,7 +313,7 @@ def _check_may_write(owner: str, caller: Caller) -> None:
     """Allow the owner, and an administrator in person on a shared record."""
     if owner == SHARED_SCOPE:
         if not caller.is_admin or caller.author.agent is not None:
-            raise NotAllowedError("Only an administrator may change a shared record.")
+            raise NotAllowedError("A shared record is managed by administrators only.")
     elif owner != caller.author.user_id:
         raise NotAllowedError("A personal record belongs to the user who creates it.")
 

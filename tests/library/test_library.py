@@ -119,7 +119,6 @@ def test_own_and_shared_records_are_readable(
         store.insert(record)
 
         assert library.get(record.id, caller) == record
-        assert library.list_versions(record.id, caller) == []
 
 
 @pytest.mark.parametrize("caller", CALLERS.values(), ids=CALLERS.keys())
@@ -155,7 +154,7 @@ def test_another_users_record_does_not_exist(
 
 
 @pytest.mark.parametrize("caller", [USER, AGENT, ADMIN_AGENT], ids=["user", "agent", "admin-agent"])
-def test_only_an_administrator_in_person_changes_a_shared_record(
+def test_only_an_administrator_in_person_manages_a_shared_record(
     library: Library, store: LibraryStore, caller: Caller
 ) -> None:
     shared = make_skill(owner=SHARED_SCOPE)
@@ -169,6 +168,8 @@ def test_only_an_administrator_in_person_changes_a_shared_record(
         library.delete(shared.id, caller)
     with pytest.raises(NotAllowedError):
         library.restore(shared.id, 1, caller, expected_version=1)
+    with pytest.raises(NotAllowedError):
+        library.list_versions(shared.id, caller)
 
     assert store.get(shared.id) == shared
 
@@ -176,6 +177,7 @@ def test_only_an_administrator_in_person_changes_a_shared_record(
 def test_an_administrator_manages_shared_skills(library: Library, store: LibraryStore) -> None:
     shared = library.create(make_skill(owner=SHARED_SCOPE), ADMIN)
     library.update(shared, ADMIN, expected_version=1)
+    assert library.list_versions(shared.id, ADMIN) == [shared]
     restored = library.restore(shared.id, 1, ADMIN, expected_version=2)
     assert restored.owner == SHARED_SCOPE
 
