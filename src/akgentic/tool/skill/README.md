@@ -1,8 +1,8 @@
 # SkillTool
 
-Lets an agent know which skills it has, open one when it needs it, and improve them. The skills live in the
-library store that the host registers (`akgentic.tool.library`), so a new or corrected skill reaches
-running teams without changing their configuration.
+Lets an agent know which skills it has, open one when it needs it, and improve them. The skills live
+in the library store that the host registers (`akgentic.tool.library`), so a new or corrected skill
+reaches running teams without changing their configuration.
 
 ```python
 from akgentic.tool import SkillTool
@@ -60,7 +60,8 @@ reaches all of the user's teams. They write the user's own skills only.
 
 - **Without a registered store, the card offers nothing** and logs one warning.
 - When the store fails, the agent keeps the list it already read. `use_skill` answers that nothing
-  was read, and the other tools that the change may not have been saved. The log names the type of the error only.
+  was read, and the other tools that the change may not have been saved. The log names the type of
+  the error only.
 
 ## Why the header is an order
 

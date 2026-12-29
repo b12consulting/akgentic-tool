@@ -424,10 +424,8 @@ class SkillTool(ToolCard):
         done = f"Created '{name}'. It applies to: {where}."
         opened, *hidden = self._named(access, name)
         if opened.id != created.id:
-            return (
-                f"{done} Here, use_skill still opens the more precise one, which applies to: "
-                f"{describe_scope(opened.scope)}."
-            )
+            where = describe_scope(opened.scope)
+            return f"{done} Here, use_skill still opens the one that applies to: {where}."
         if hidden:
             return f"{done} It hides the one that applies to: {describe_scope(hidden[0].scope)}."
         return done

@@ -571,8 +571,21 @@ def test_a_name_used_under_other_conditions_says_which_skill_is_opened(
         "Created 'refund'. It applies to: customer. It hides the one that applies to: always."
     )
     assert create("refund", *NEW, ["support"]) == (
-        "Created 'refund'. It applies to: support. Here, use_skill still opens the more precise "
-        "one, which applies to: customer."
+        "Created 'refund'. It applies to: support. Here, use_skill still opens the one that "
+        "applies to: customer."
+    )
+
+
+def test_two_scope_ids_are_equally_precise_and_the_cards_first_one_is_opened(
+    store: LibraryStore,
+) -> None:
+    store.insert(make_skill(scope=make_scope("support")))
+
+    created = Bound(**SCOPED, **WRITING).tools["create_skill"]("refund", *NEW, ["sales"])
+
+    assert created == (
+        "Created 'refund'. It applies to: sales. Here, use_skill still opens the one that applies "
+        "to: support."
     )
 
 
