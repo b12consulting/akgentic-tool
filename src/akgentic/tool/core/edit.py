@@ -253,9 +253,11 @@ def substitute_edit(
             return None
         return content[: match.start] + item.new_string + content[match.end :]
 
-    result = content
-    found_any = False
-    while (match := matcher.find(result, item.old_string, exact_only=exact_only)) is not None:
-        found_any = True
-        result = result[: match.start] + item.new_string + result[match.end :]
-    return result if found_any else None
+    # Only the text after the last replacement is searched: the inserted text may match too.
+    done, rest = "", content
+    while match := matcher.find(rest, item.old_string, exact_only=exact_only):
+        if match.start == match.end:  # An empty match would never move forward.
+            break
+        done += rest[: match.start] + item.new_string
+        rest = rest[match.end :]
+    return done + rest if rest != content else None
