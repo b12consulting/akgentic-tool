@@ -38,11 +38,30 @@ the key, and the value comes from the team. A card without a scope has no such a
 
 - **A memory saved without a condition reaches all of the user's teams.**
 - **Copying a configuration copies its scope ids,** so the teams of both share their records.
-- **Metadata keys go from general to precise, with the client first.** Choosing `case` above means
-  this case of this customer. The order matters: `["case", "customer"]` does not find what was saved
-  with `["customer", "case"]`.
 - **Metadata is read when the agent starts.** A later change applies after the team is resumed. A
   declared key without a value stops the agent from starting.
+
+### Keeping clients apart
+
+The card declares `scope_metadata_keys=["customer", "case"]`, from general to precise. The agent
+then gives one key for each memory, and **a key includes those declared before it**. In a team whose
+metadata is `customer = acme` and `case = 42`:
+
+| `applies_to` | Saved for | Which of the user's teams read it |
+|---|---|---|
+| `["case"]` | customer `acme` and case `42` | Those of `acme` on case `42` |
+| `["customer"]` | customer `acme` | All those of `acme` |
+| `[]` | No condition | All of them, **for every client** |
+
+So `["case"]` is the normal choice for a note about a client's case. A team of `contoso` on its own
+case `42` does not read it.
+
+- **Declare the client first.** With `["case", "customer"]`, or `["case"]` alone, `case` means case
+  `42` of any client.
+- **Do not change the order later.** A memory saved with both keys is not found under the other
+  order.
+- **The agent can still choose `[]`.** The tool tells it to take the most precise condition when in
+  doubt, but nothing refuses a memory without one.
 
 ## When the store is missing or fails
 
