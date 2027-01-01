@@ -14,13 +14,13 @@ from akgentic.core.messages.orchestrator import StartMessage
 from akgentic.core.utils import SerializableBaseModel
 from pydantic import ValidationError
 
+from akgentic.tool.core.edit import EditItem
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.workspace.actor import (
     WORKSPACE_ACTOR_ROLE,
     WorkspaceActor,
     workspace_actor_name,
 )
-from akgentic.tool.workspace.edit import EditItem
 
 # From where it is **defined**, never through ``card/params.py``'s re-export:
 # ``test_exec.py`` is what holds that re-export in place, so a spec importing
@@ -460,7 +460,7 @@ class TestWorkspaceEdit:
 class TestWorkspaceMultiEdit:
     def test_multi_edit_sequential_success(self, tmp_path: Path) -> None:
         """workspace_multi_edit applies edits sequentially and returns combined diff."""
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         tool, fs = make_wired_tool(tmp_path)
         seed(tool, fs, "a.py", b"x = 1\n")
@@ -485,7 +485,7 @@ class TestWorkspaceMultiEdit:
         actor stages every substitution in memory and publishes nothing until
         all of them pass, so a half-applied batch is no longer reachable.
         """
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         tool, fs = make_wired_tool(tmp_path)
         seed(tool, fs, "a.py", b"x = 1\n")
@@ -506,7 +506,7 @@ class TestWorkspaceMultiEdit:
 
     def test_multi_edit_replace_all_in_item(self, tmp_path: Path) -> None:
         """workspace_multi_edit applies replace_all=True on a single EditItem."""
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         tool, fs = make_wired_tool(tmp_path)
         seed(tool, fs, "a.py", b"foo\nfoo\nfoo\n")
@@ -524,7 +524,7 @@ class TestWorkspaceMultiEdit:
 
     def test_multi_edit_replace_all_not_found_returns_error(self, tmp_path: Path) -> None:
         """workspace_multi_edit with replace_all=True returns [ERROR] when not found."""
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         tool, fs = make_wired_tool(tmp_path)
         seed(tool, fs, "a.py", b"hello world\n")

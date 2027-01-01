@@ -26,6 +26,7 @@ import importlib
 
 import akgentic.tool
 import akgentic.tool.workspace as ws
+from akgentic.tool.core import edit as core_edit
 
 # Captured verbatim from ``akgentic/tool/workspace/__init__.py``'s ``__all__``
 # before the move: 102 names. It has grown since, one deliberate addition at a
@@ -292,6 +293,11 @@ class TestWorkspacePublicSurface:
     def test_facade_and_package_expose_the_same_class(self) -> None:
         """``akgentic.tool.WorkspaceTool`` and the package's must be one object."""
         assert akgentic.tool.WorkspaceTool is ws.WorkspaceTool
+
+    def test_the_shared_edit_names_are_the_core_objects(self) -> None:
+        """Re-exported from ``akgentic.tool.core.edit``, never defined a second time."""
+        for name in ("EditItem", "EditMatcher", "MatchResult", "substitute_edit"):
+            assert getattr(ws, name) is getattr(core_edit, name)
 
 
 class TestStoredModelMarkersStillResolve:

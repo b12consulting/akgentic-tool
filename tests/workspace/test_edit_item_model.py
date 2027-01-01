@@ -10,7 +10,7 @@ import pytest
 from akgentic.core.utils.serializer import SerializableBaseModel
 from pydantic import TypeAdapter, ValidationError
 
-from akgentic.tool.workspace.edit import EditItem
+from akgentic.tool.core.edit import EditItem
 
 _EDIT = {"path": "notes.md", "old_string": "a", "new_string": "b"}
 
@@ -44,3 +44,20 @@ def test_edit_item_round_trips() -> None:
 
 def test_edit_item_stays_a_plain_base_model() -> None:
     assert not issubclass(EditItem, SerializableBaseModel)
+
+
+def test_the_schema_the_model_reads_is_pinned() -> None:
+    """The docstring is the description sent to the LLM, so rewording it is a change."""
+    assert EditItem.model_json_schema() == {
+        "additionalProperties": False,
+        "description": "A single find-and-replace operation for workspace_multi_edit.",
+        "properties": {
+            "path": {"title": "Path", "type": "string"},
+            "old_string": {"title": "Old String", "type": "string"},
+            "new_string": {"title": "New String", "type": "string"},
+            "replace_all": {"default": False, "title": "Replace All", "type": "boolean"},
+        },
+        "required": ["path", "old_string", "new_string"],
+        "title": "EditItem",
+        "type": "object",
+    }

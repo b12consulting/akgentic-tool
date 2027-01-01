@@ -29,12 +29,12 @@ from unittest.mock import patch
 
 import pytest
 
+from akgentic.tool.core.edit import EditItem
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.workspace.actor import WorkspaceActor
 from akgentic.tool.workspace.documents.cache import DocumentCache
 from akgentic.tool.workspace.documents.models import RagFile, RagStatus
 from akgentic.tool.workspace.documents.store import YamlDocumentStore
-from akgentic.tool.workspace.edit import EditItem
 from akgentic.tool.workspace.models import (
     GITIGNORE_NAME,
     MAX_REJECTION_DIFF_LINES,
@@ -1434,7 +1434,7 @@ class TestEveryMutationConvergesOnOnePoint:
         refusals below are fine, because what is asserted is that the call
         *arrived*, not what it decided.
         """
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         seen: list[str] = []
         real = WorkspaceTool._gated
@@ -1590,7 +1590,7 @@ class TestTheStaleMarkReachesTheIndex:
     def test_a_multi_edit_signals_every_file_it_wrote(
         self, orchestrator_proxy: FakeOrchestratorProxy, workspace_tree: Path
     ) -> None:
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         for name, body in (("a.py", "x = 1\n"), ("b.py", "y = 2\n")):
             (workspace_tree / name).write_text(body, encoding="utf-8")

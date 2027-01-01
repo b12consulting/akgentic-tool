@@ -49,10 +49,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from akgentic.tool.core.edit import EditItem, EditMatcher, substitute_edit
 from akgentic.tool.core.locks import LOCKS_DIR_NAME, hold
 from akgentic.tool.workspace.edit import (
-    EditItem,
-    EditMatcher,
     FilePatch,
     HunkContextError,
     deleted_paths,
@@ -62,7 +61,6 @@ from akgentic.tool.workspace.edit import (
     parse_patch,
     patch_label,
     render_file_patch,
-    substitute_edit,
     unified,
     write_and_diff,
 )

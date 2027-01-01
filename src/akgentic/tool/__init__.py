@@ -40,6 +40,7 @@ from .errors import (  # noqa: F401
     ToolObserverGone,
 )
 from .mailbox.mailbox import MailboxTool  # noqa: F401
+from .memory.tool import MemoryTool  # noqa: F401
 from .metadata.tool import MetadataTool  # noqa: F401
 from .model.observer import ModelSwitchToolObserver  # noqa: F401
 from .model.state import ModelCompaction, ModelRow  # noqa: F401
@@ -102,6 +103,7 @@ __all__ = [
     "team",
     "workspace",
     "MailboxTool",
+    "MemoryTool",
     "MetadataTool",
     "ModelTool",
     "NotificationTool",

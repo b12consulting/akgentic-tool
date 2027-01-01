@@ -1,5 +1,6 @@
 """Workspace module — filesystem backend for team-scoped file operations."""
 
+from akgentic.tool.core.edit import EditItem, EditMatcher, MatchResult, substitute_edit
 from akgentic.tool.workspace.actor import (
     WORKSPACE_ACTOR_NAME,
     WORKSPACE_ACTOR_ROLE,
@@ -58,12 +59,9 @@ from akgentic.tool.workspace.documents.store import (
     resolve_document_store,
 )
 from akgentic.tool.workspace.edit import (
-    EditItem,
-    EditMatcher,
     FilePatch,
     Hunk,
     HunkContextError,
-    MatchResult,
     apply_file_patch,
     deleted_paths,
     detect_line_ending,
@@ -73,7 +71,6 @@ from akgentic.tool.workspace.edit import (
     parse_patch,
     patch_label,
     render_file_patch,
-    substitute_edit,
     unified,
     write_and_diff,
 )

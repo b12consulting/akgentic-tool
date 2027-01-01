@@ -48,6 +48,8 @@ from akgentic.tool.core import (
     ToolFactory,
     ToolState,
 )
+from akgentic.tool.library import register_library_store, unregister_library_store
+from akgentic.tool.library.backends.yaml import YamlLibraryStore
 from akgentic.tool.mcp import MCPHTTPConnectionConfig
 from akgentic.tool.metadata.tool import RenderMetadata
 from tests.notification.conftest import FAKE_MESSAGE_PATH
@@ -134,6 +136,13 @@ def _kg_observer(stack: ExitStack) -> object:
     return observer
 
 
+def _library_observer(stack: ExitStack) -> object:
+    """Without a store these cards offer no tool. This one is never read or written."""
+    register_library_store(YamlLibraryStore(Path("unused")))
+    stack.callback(unregister_library_store)
+    return _permissive_observer(stack)
+
+
 def _workspace_observer(stack: ExitStack) -> object:
     proxy = FakeOrchestratorProxy()
     stack.callback(proxy.stop_all)
@@ -157,6 +166,10 @@ WIRING: dict[str, _Wiring] = {
     "MCPTool": _Wiring(
         card_kwargs={"connection": MCPHTTPConnectionConfig(url="https://mcp.acme.example/mcp")}
     ),
+    "MemoryTool": _Wiring(
+        observer=_library_observer,
+        card_kwargs={"scope_ids": ["support"], "tags": ["style"], "allow_new_tags": True},
+    ),
     "MetadataTool": _Wiring(param_kwargs={RenderMetadata: {"template": "Customer {name}"}}),
     "ModelTool": _Wiring(),
     # The default message_class lives in akgentic-agent, which this package does not
@@ -164,7 +177,7 @@ WIRING: dict[str, _Wiring] = {
     "NotificationTool": _Wiring(card_kwargs={"message_class": FAKE_MESSAGE_PATH}),
     "PlanningTool": _Wiring(),
     "SearchTool": _Wiring(),
-    "SkillTool": _Wiring(),
+    "SkillTool": _Wiring(observer=_library_observer, card_kwargs={"scope_ids": ["support"]}),
     "TeamTool": _Wiring(),
     "WorkspaceTool": _Wiring(
         observer=_workspace_observer, card_kwargs={"workspace_id": WORKSPACE_NAME}
@@ -173,6 +186,9 @@ WIRING: dict[str, _Wiring] = {
 """Keyed by class name so a missing entry fails as a mismatch, never as a skip."""
 
 CONFIGURATIONS = ("default", "maximal")
+
+INSTRUCTIONS = "Be brief."
+"""Given to every capability by the build named ``instructed``, otherwise the maximal one."""
 
 
 def _capability_params(card_cls: type[ToolCard]) -> Iterator[tuple[str, type[BaseToolParam]]]:
@@ -202,8 +218,12 @@ def _build_tools(
     """The ``TOOL_CALL`` tools exactly as the agent receives them: wrapped for retries."""
     wiring = WIRING[card_cls.__name__]
     kwargs: dict[str, object] = dict(wiring.card_kwargs)
-    if configuration == "maximal":
-        kwargs.update(_maximal_fields(card_cls, wiring))
+    if configuration != "default":
+        fields = _maximal_fields(card_cls, wiring)
+        if configuration == "instructed":
+            for params in fields.values():
+                params.instructions = INSTRUCTIONS
+        kwargs.update(fields)
     card = card_cls(**kwargs)
     observer = wiring.observer(stack)
     # Cards hold their observer weakly: the stack keeps it alive until the test ends.
@@ -391,6 +411,20 @@ def test_a_request_list_never_validates(
         if _validates(tool, {**valid, "messages": [_REQUEST]}):
             failures.append(f"{tool.name}: payload (b) — a request list beside {valid} validated")
     assert not failures, "\n".join(failures)
+
+
+@pytest.mark.parametrize("card_cls", DISCOVERED_CARDS, ids=lambda cls: cls.__name__)
+def test_the_instructions_of_a_capability_reach_the_model(
+    card_cls: type[ToolCard], stack: ExitStack
+) -> None:
+    """In the tool's description, not only in its docstring, and the arguments keep theirs."""
+    for fn in _build_tools(card_cls, "instructed", stack):
+        if INSTRUCTIONS in (fn.__doc__ or ""):
+            tool: Tool[None] = Tool(fn)
+            assert INSTRUCTIONS in (tool.tool_def.description or ""), tool.name
+            if "Args:" in (fn.__doc__ or ""):
+                arguments = tool.tool_def.parameters_json_schema["properties"].values()
+                assert any("description" in argument for argument in arguments), tool.name
 
 
 def _open_object(schema: JsonSchema) -> str | None:

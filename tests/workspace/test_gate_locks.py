@@ -353,7 +353,7 @@ class TestTheWritersRefreshHappensInsideTheHeldLock:
         Three publication points reach ``_accept``, and a lock held around one of
         them says nothing about the other two.
         """
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         for name, body in (("a.py", "x = 1\n"), ("b.py", "y = 2\n")):
             (workspace_tree / name).write_text(body, encoding="utf-8")
@@ -767,7 +767,7 @@ class TestTheBusyRefusalIsCrossProcess:
         and it is still refused — which is what says the check is at the
         convergence point rather than in the five places that happened to need it.
         """
-        from akgentic.tool.workspace.edit import EditItem
+        from akgentic.tool.core.edit import EditItem
 
         (workspace_tree / "notes.md").write_text("alpha\nbravo\n", encoding="utf-8")
         card = WorkspaceTool(workspace_id=WORKSPACE_NAME)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from akgentic.tool.workspace.edit import EditMatcher, detect_line_ending, normalise_endings
+from akgentic.tool.core.edit import EditMatcher
+from akgentic.tool.workspace.edit import detect_line_ending, normalise_endings
 
 # ---------------------------------------------------------------------------
 # Strategy 1: exact

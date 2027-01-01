@@ -29,13 +29,13 @@ from uuid import uuid4
 import pytest
 from akgentic.core.agent_config import BaseConfig
 
+from akgentic.tool.core.edit import EditItem
 from akgentic.tool.errors import RetriableError
 from akgentic.tool.workspace.actor import (
     WORKSPACE_ACTOR_ROLE,
     WorkspaceActor,
     workspace_actor_name,
 )
-from akgentic.tool.workspace.edit import EditItem
 from akgentic.tool.workspace.journal import GitJournal, git_dir_for
 from akgentic.tool.workspace.models import (
     DEFAULT_GIT_TIMEOUT_S,

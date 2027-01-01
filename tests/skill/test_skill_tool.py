@@ -1,19 +1,4 @@
-"""``SkillTool``: the menu in the prefix, the bodies on demand, and nothing kept.
-
-Story 33-1 (ADR-039). Three properties carry the whole design, and each has a class
-below whose failure means the card no longer does what it was built for:
-
-* ``use_skill`` returns the **body**, in the tool result — not an acknowledgement that
-  the body is on its way (``TestUseSkill``);
-* the card records **nothing** — two calls leave it byte-identical to a card that was
-  never called (``TestTheCardKeepsNothing``);
-* the menu is O(skills), never O(content), which is what lets it live in the frozen
-  prefix at all (``TestMenuCostIsIndependentOfBodySize``).
-
-The observer here is a bare ``Mock(spec=ActorToolObserver)``: this card needs no
-observer, so nothing is wired onto it. It exists only so ``TestNoRetention`` has
-something weak-referenceable to collect.
-"""
+"""``SkillTool`` with its own list in ``param``. ``test_skill_library.py`` covers the store."""
 
 from __future__ import annotations
 
@@ -78,8 +63,17 @@ def _observer() -> Mock:
 
 
 class TestCardSurface:
-    def test_the_card_declares_exactly_one_field(self) -> None:
-        assert set(SkillTool.model_fields) == {"param"}
+    def test_the_card_declares_its_fields(self) -> None:
+        assert set(SkillTool.model_fields) == {
+            "scope_ids",
+            "scope_metadata_keys",
+            "max_skills",
+            "skills",
+            "use_skill",
+            "create_skill",
+            "update_skill",
+            "param",
+        }
 
     def test_the_capability_ships_on(self) -> None:
         assert SkillTool.model_fields["param"].default is True
@@ -109,7 +103,15 @@ class TestCardSurface:
         assert akgentic.tool.skill.SkillTool is SkillTool
         assert akgentic.tool.skill.Skills is Skills
         assert akgentic.tool.skill.SkillEntry is SkillEntry
-        assert set(akgentic.tool.skill.__all__) == {"SkillEntry", "SkillTool", "Skills"}
+        assert set(akgentic.tool.skill.__all__) == {
+            "CreateSkill",
+            "SkillEntry",
+            "SkillMenu",
+            "SkillTool",
+            "Skills",
+            "UpdateSkill",
+            "UseSkill",
+        }
         assert akgentic.tool.SkillTool is SkillTool
         assert "SkillTool" in akgentic.tool.__all__
 
@@ -153,19 +155,10 @@ class TestMenu:
         lines = _menu(_card()).splitlines()[1:]
         assert [line.split(" — ")[0] for line in lines] == ["refund-policy", "escalation"]
 
-    def test_an_empty_library_contributes_the_empty_string(self) -> None:
-        card = SkillTool(param=Skills(skills=[]))
-        assert card.get_system_prompts(), "the capability is still enabled"
-        assert _menu(card) == ""
-
     def test_the_menu_never_carries_a_body(self) -> None:
         rendered = _menu(_card())
         assert REFUND.content not in rendered
         assert ESCALATION.content not in rendered
-
-    def test_the_default_card_renders_an_empty_menu(self) -> None:
-        """``param=True`` means "enabled with defaults", and the default library is empty."""
-        assert _menu(SkillTool()) == ""
 
 
 # ── AC5 / NFR1: the prefix cost is O(skills), never O(content) ────────────────
@@ -215,11 +208,6 @@ class TestUseSkill:
         assert "refunds" in message
         assert "refund-policy" in message
         assert "escalation" in message
-
-    def test_an_unknown_name_against_an_empty_library_still_raises_retriable(self) -> None:
-        card = SkillTool(param=Skills(skills=[]))
-        with pytest.raises(RetriableError):
-            card.get_tools()[0]("refund-policy")
 
     def test_calling_it_twice_on_one_name_returns_the_body_both_times(self) -> None:
         """No "already loaded" case exists — after a fold, the repeat call is the point."""
@@ -293,28 +281,14 @@ class TestChannels:
         assert card.get_tools() == []
         assert list(card.get_commands()) == [Skills]
 
-    def test_a_disabled_card_contributes_nothing_and_raises_nothing(self) -> None:
-        card = SkillTool(param=False)
-        card.observer(_observer())
-
-        assert card.get_system_prompts() == []
-        assert card.get_tools() == []
-        assert card.get_commands() == {}
-
-    def test_the_default_card_contributes_on_all_three_channels(self) -> None:
-        card = SkillTool()
-        assert len(card.get_system_prompts()) == 1
-        assert len(card.get_tools()) == 1
-        assert list(card.get_commands()) == [Skills]
-
 
 # ── AC9 / NFR2: the card keeps no per-agent runtime state ─────────────────────
 
 
 class TestTheCardKeepsNothing:
-    def test_it_declares_no_private_attribute_of_its_own(self) -> None:
-        """Invariant 2: the inherited weak observer is the only one there is."""
-        assert set(SkillTool.__private_attributes__) == set(ToolCard.__private_attributes__)
+    def test_its_only_private_attribute_is_the_access_to_the_store(self) -> None:
+        own = set(SkillTool.__private_attributes__) - set(ToolCard.__private_attributes__)
+        assert own == {"_access"}
 
     def test_two_calls_leave_the_card_indistinguishable_from_a_fresh_one(self) -> None:
         card = _card()

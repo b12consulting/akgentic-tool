@@ -27,9 +27,10 @@ CHAIN: list[str] = [
     "factory",
 ]
 
-# Modules that sit OUTSIDE the chain: ``deferred`` depends on ``akgentic.core`` only and
-# ``locks`` on nothing. Nothing in the chain may reach for them either.
-OUTSIDE_CHAIN: list[str] = ["deferred", "locks"]
+# Modules that sit OUTSIDE the chain: ``deferred`` and ``metadata_key`` depend on
+# ``akgentic.core`` only, ``edit`` on ``pydantic`` only and ``locks`` on nothing. Nothing in
+# the chain may reach for them either.
+OUTSIDE_CHAIN: list[str] = ["deferred", "edit", "locks", "metadata_key"]
 
 _TRACKED: set[str] = set(CHAIN) | set(OUTSIDE_CHAIN)
 

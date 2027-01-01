@@ -130,8 +130,9 @@ CAPABILITY_CLOSURES: dict[str, frozenset[str]] = {
         f"{PACKAGE}.write",
         f"{PACKAGE}.write.gate",
         f"{PACKAGE}.write.params",
-        # ``EditItem`` in the closures' signatures, and twelve more names in the
-        # gate. **On this row rather than in ``SPINE``, and the distinction is
+        # The patch and line-ending helpers the gate calls; ``EditItem`` and the
+        # matcher come from ``akgentic.tool.core.edit``.
+        # **On this row rather than in ``SPINE``, and the distinction is
         # the one that decides where a later capability's shared module goes.**
         # ``readers.py`` earns ``SPINE`` on the evidence: seven consumers in
         # ``src/`` spread over four capabilities *and the spine itself*
